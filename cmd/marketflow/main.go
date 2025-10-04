@@ -6,7 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"marketflow/internal/adapters/exchange"
-	"marketflow/internal/adapters/redis" // <--- Добавлен импорт Redis адаптера
+	"marketflow/internal/adapters/postgres" // <--- Добавлен импорт Postgres адаптера
+	"marketflow/internal/adapters/redis"
 	"marketflow/internal/concurrency"
 	"marketflow/internal/config"
 	"marketflow/internal/domain"
@@ -59,8 +60,16 @@ func main() {
 		}
 	}()
 
+	// --- Инициализация PostgreSQL Repository ---
+	postgresRepo, err := postgres.NewPostgresRepository(cfg.Postgres)
+	if err != nil {
+		slog.Error("Failed to initialize PostgreSQL repository", "error", err)
+		os.Exit(1)
+	}
+	defer postgresRepo.Close() // Закрываем пул соединений при завершении работы
+
 	// --- 1. Источники данных (пока только TestGenerator) ---
-	generatorOutputChan := make(chan domain.Price, 100) // Увеличил буфер для генератора
+	generatorOutputChan := make(chan domain.Price, 100)
 	testGen := exchange.NewTestGenerator("TestExchange", cfg.TestGenerator)
 
 	wg.Add(1)
@@ -70,7 +79,7 @@ func main() {
 		if err != nil && err != context.Canceled {
 			slog.Error("Test generator stopped with error", "generator", testGen.GetName(), "error", err)
 		}
-		close(generatorOutputChan) // Важно: закрыть канал после завершения генератора
+		close(generatorOutputChan)
 	}()
 
 	// --- 2. Fan-Out Distributor ---
@@ -111,36 +120,121 @@ func main() {
 	fanInAggregator := concurrency.NewFanInAggregator("GlobalFanInAggregator", fanInInputChans, 200)
 	fanInAggregator.Start(ctx)
 
-	// --- 5. Конечный потребитель агрегированных цен (теперь с Redis) ---
+	// --- 5. Конечный потребитель агрегированных цен (сохранение в Redis) ---
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		for {
 			select {
 			case <-ctx.Done():
-				slog.Info("Final consumer stopped.", "reason", ctx.Err())
+				slog.Info("Final consumer (Redis saver) stopped.", "reason", ctx.Err())
 				return
 			case price, ok := <-fanInAggregator.GetOutputChannel():
 				if !ok {
-					slog.Info("FanIn aggregator output channel closed, final consumer stopping.")
+					slog.Info("FanIn aggregator output channel closed, final consumer (Redis saver) stopping.")
 					return
 				}
-				slog.Info("Aggregated price received for further processing (Redis/PostgreSQL)",
-					"exchange", price.Exchange,
-					"symbol", price.Symbol,
-					"value", price.Value,
-					"timestamp", price.Timestamp.Format(time.RFC3339),
-				)
+				// slog.Info("Aggregated price received for further processing (Redis/PostgreSQL)",
+				// 	"exchange", price.Exchange,
+				// 	"symbol", price.Symbol,
+				// 	"value", price.Value,
+				// 	"timestamp", price.Timestamp.Format(time.RFC3339),
+				// )
 
-				// --- Логика сохранения в Redis ---
-				// 1. Сохраняем последнюю цену
 				if err := redisCache.SaveLatestPrice(ctx, price); err != nil {
 					slog.Error("Failed to save latest price to Redis", "error", err, "price", price)
 				}
 
-				// 2. Добавляем "сырую" цену для агрегации
 				if err := redisCache.AddRawPrice(ctx, price); err != nil {
 					slog.Error("Failed to add raw price to Redis", "error", err, "price", price)
+				}
+			}
+		}
+	}()
+
+	// --- 6. Служба агрегации (из Redis в PostgreSQL) ---
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(cfg.App.AggregationInterval)
+		defer ticker.Stop()
+
+		slog.Info("Aggregation service started", "interval", cfg.App.AggregationInterval)
+
+		for {
+			select {
+			case <-ctx.Done():
+				slog.Info("Aggregation service stopped.", "reason", ctx.Err())
+				return
+			case <-ticker.C:
+				slog.Info("Starting periodic price aggregation and storage to PostgreSQL.")
+				// Получаем все уникальные пары и биржи, которые мы обрабатываем.
+				// В реальном приложении это может быть динамический список из Redis
+				// или статический из конфига. Для начала используем статический.
+				for exchangeName := range map[string]struct{}{testGen.GetName(): {}} { // Пока только TestExchange
+					for symbol := range domain.ValidTradingPairs {
+						slog.Debug("Aggregating for", "exchange", exchangeName, "symbol", symbol)
+
+						// 1. Получаем сырые цены за последний интервал
+						// (например, за cfg.App.RedisRetentionDuration назад)
+						now := time.Now()
+						from := now.Add(-cfg.App.RedisRetentionDuration) // Данные, которые мы хотим агрегировать
+						to := now                                        // До текущего момента
+
+						rawPrices, err := redisCache.GetRawPricesRange(ctx, symbol, exchangeName, from, to)
+						if err != nil {
+							slog.Error("Failed to get raw prices for aggregation", "error", err, "exchange", exchangeName, "symbol", symbol)
+							continue
+						}
+
+						if len(rawPrices) == 0 {
+							slog.Debug("No raw prices found for aggregation", "exchange", exchangeName, "symbol", symbol)
+							continue
+						}
+
+						// 2. Вычисляем min, max, average
+						var (
+							minPrice float64 = rawPrices[0].Value
+							maxPrice float64 = rawPrices[0].Value
+							sumPrice float64 = 0
+						)
+
+						for _, p := range rawPrices {
+							if p.Value < minPrice {
+								minPrice = p.Value
+							}
+							if p.Value > maxPrice {
+								maxPrice = p.Value
+							}
+							sumPrice += p.Value
+						}
+						averagePrice := sumPrice / float64(len(rawPrices))
+
+						// 3. Создаем агрегированный объект
+						aggregatedPrice := domain.AggregatedPrice{
+							PairName:     symbol,
+							Exchange:     exchangeName,
+							Timestamp:    now, // Время, когда произошла агрегация
+							AveragePrice: averagePrice,
+							MinPrice:     minPrice,
+							MaxPrice:     maxPrice,
+						}
+
+						// 4. Сохраняем в PostgreSQL
+						err = postgresRepo.SaveAggregatedPrices(ctx, []domain.AggregatedPrice{aggregatedPrice})
+						if err != nil {
+							slog.Error("Failed to save aggregated price to PostgreSQL", "error", err, "price", aggregatedPrice)
+						} else {
+							slog.Info("Saved aggregated price to PostgreSQL", "exchange", exchangeName, "symbol", symbol, "avg", averagePrice)
+						}
+
+						// 5. Очищаем старые данные из Redis
+						// Очищаем данные, которые старше начала текущего агрегационного интервала.
+						// Если мы агрегируем за 1 минуту, то очищаем все, что старше 1 минуты назад от текущего момента.
+						if err := redisCache.CleanOldRawPrices(ctx, symbol, exchangeName, from); err != nil {
+							slog.Error("Failed to clean old raw prices from Redis", "error", err, "exchange", exchangeName, "symbol", symbol)
+						}
+					}
 				}
 			}
 		}
