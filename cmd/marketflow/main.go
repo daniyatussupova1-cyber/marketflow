@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"marketflow/internal/adapters/exchange"
-	"marketflow/internal/adapters/postgres" // <--- Добавлен импорт Postgres адаптера
+	"marketflow/internal/adapters/postgres"
 	"marketflow/internal/adapters/redis"
 	"marketflow/internal/concurrency"
 	"marketflow/internal/config"
