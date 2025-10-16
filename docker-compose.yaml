@@ -1,57 +1,71 @@
+version: '3.8'
+
 services:
-  app:
-    build: .
-    env_file:
-      - .env
-    depends_on:
-      - postgres
-      - redis
-      - exchange1
-      - exchange2
-      - exchange3
+  redis:
+    image: redis:7.2-alpine
     ports:
-      - "8080:8080"
+      - "6379:6379"
     volumes:
-      - ./logs:/app/logs
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    networks:
+      - marketflow-net
 
   postgres:
     image: postgres:15-alpine
-    container_name: postgres
-    env_file:
-      - .env
+    ports:
+      - "5432:5432"
     environment:
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: marketflow
     volumes:
-      - pgdata:/var/lib/postgresql/data
-      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    networks:
+      - marketflow-net
 
-  redis:
-    image: redis:7-alpine
-    container_name: redis
-    env_file:
-      - .env
+  marketflow:
+    build:
+      context: .
+      dockerfile: Dockerfile
     ports:
-      - "6379:6379"
-
-  exchange1:
-    image: terow/exchanges:v1
-    container_name: exchange1
-    ports:
-      - "40101:40101"
-
-  exchange2:
-    image: terow/exchanges:v2
-    container_name: exchange2
-    ports:
-      - "40102:40102"
-
-  exchange3:
-    image: terow/exchanges:v3
-    container_name: exchange3
-    ports:
-      - "40103:40103"
+      - "8080:8080"
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      - CONFIG_PATH=/app/config.yaml
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_USER=postgres
+      - DB_PASSWORD=postgres
+      - DB_NAME=marketflow
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    volumes:
+      - ./config.yaml:/app/config.yaml
+    restart: unless-stopped
+    networks:
+      - marketflow-net
 
 volumes:
-  pgdata:
+  redis_data:
+  postgres_data:
+
+networks:
+  marketflow-net:
+    driver: bridge

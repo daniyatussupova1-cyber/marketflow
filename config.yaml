@@ -1,51 +1,30 @@
-    
-# config.yaml
 app:
+  name: marketflow
   port: 8080
-  mode: "test" # Может быть "live" или "test". По умолчанию - "test" для удобства разработки
-  workerPoolSizePerExchange: 5
-  aggregationInterval: 1m # Интервал, через который данные агрегируются и сохраняются в PostgreSQL
-  redisRetentionDuration: 1m # Сколько времени хранить "сырые" данные в Redis для расчета min/max/avg
 
-postgres:
-  host: "localhost"
+database:
+  host: postgres
   port: 5432
-  user: "marketuser"
-  password: "marketpassword"
-  dbname: "marketflow_db"
-  sslmode: "disable"
-  maxConnections: 10
-  minConnections: 2
-  connectionTimeout: 5s
+  user: postgres
+  password: postgres
+  name: marketflow
+  ssl_mode: disable
 
 redis:
-  host: "localhost"
+  host: redis
   port: 6379
-  password: "" # Если нет пароля
-  db: 0 # Номер базы данных Redis
-  poolSize: 10
-  dialTimeout: 5s
 
 exchanges:
-  exchange1:
-    host: "localhost"
+  - name: exchange1
+    host: exchange1
     port: 40101
-  exchange2:
-    host: "localhost"
+  - name: exchange2
+    host: exchange2
     port: 40102
-  exchange3:
-    host: "localhost"
+  - name: exchange3
+    host: exchange3
     port: 40103
 
-testGenerator:
-  # Если ваш генератор тестовых данных будет запускаться отдельно и отдавать данные по TCP
-  # Или это просто конфигурация для внутреннего генератора
-  host: "localhost" # Если генератор запускается как отдельный процесс
-  port: 40104 # Пример порта для тестового генератора
-  generationInterval: 100ms # Как часто генерировать новые данные в тестовом режиме
-
-log:
-  level: "info" # debug, info, warn, error
-  format: "text" # text, json
-
-  
+logging:
+  level: info
+  format: json
