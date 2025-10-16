@@ -1,184 +1,254 @@
 package redis
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
-	"log/slog"
-	"marketflow/internal/config"
 	"marketflow/internal/domain"
+	"net"
 	"strconv"
+	"strings"
 	"time"
-
-	"github.com/redis/go-redis/v9"
 )
 
-const (
-	// Redis key prefix for latest prices (string key or hash key)
-	keyLatestPrice = "latest_price:%s:%s" // latest_price:<exchange>:<symbol>
-	// Redis key prefix for raw prices (Sorted Set)
-	keyRawPrices = "raw_prices:%s:%s" // raw_prices:<exchange>:<symbol>
-)
-
-// RedisCache реализует domain.MarketDataCache.
 type RedisCache struct {
-	client            *redis.Client
-	cfg               config.RedisConfig
-	retentionDuration time.Duration // Длительность хранения "сырых" данных
+	addr     string
+	password string
+	conn     net.Conn
+	reader   *bufio.Reader
 }
 
-// NewRedisCache создает новый экземпляр RedisCache.
-func NewRedisCache(cfg config.RedisConfig, appCfg config.AppConfig) (*RedisCache, error) {
-	client := redis.NewClient(&redis.Options{
-		Addr:         fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
-		Password:     cfg.Password,
-		DB:           cfg.DB,
-		PoolSize:     cfg.PoolSize,
-		DialTimeout:  cfg.DialTimeout,
-		ReadTimeout:  cfg.DialTimeout, // Используем тот же таймаут для чтения
-		WriteTimeout: cfg.DialTimeout, // Используем тот же таймаут для записи
-	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), cfg.DialTimeout)
-	defer cancel()
-
-	// Проверяем соединение с Redis
-	_, err := client.Ping(ctx).Result()
-	if err != nil {
-		return nil, fmt.Errorf("failed to connect to Redis: %w", err)
+func NewRedisCache(host string, port int, password string) (*RedisCache, error) {
+	rc := &RedisCache{
+		addr:     fmt.Sprintf("%s:%d", host, port),
+		password: password,
 	}
 
-	slog.Info("Successfully connected to Redis", "host", cfg.Host, "port", cfg.Port, "db", cfg.DB)
+	if err := rc.connect(); err != nil {
+		return nil, err
+	}
 
-	return &RedisCache{
-		client:            client,
-		cfg:               cfg,
-		retentionDuration: appCfg.RedisRetentionDuration,
-	}, nil
+	return rc, nil
 }
 
-// SaveLatestPrice сохраняет самую последнюю цену для данной пары/биржи.
-func (rc *RedisCache) SaveLatestPrice(ctx context.Context, price domain.Price) error {
-	key := fmt.Sprintf(keyLatestPrice, price.Exchange, price.Symbol)
-	// Преобразуем Price в JSON для хранения
-	priceJSON, err := json.Marshal(price)
+func (rc *RedisCache) connect() error {
+	conn, err := net.Dial("tcp", rc.addr)
 	if err != nil {
-		return fmt.Errorf("failed to marshal price to JSON: %w", err)
+		return fmt.Errorf("failed to connect to Redis: %w", err)
 	}
 
-	// Устанавливаем цену. Нет необходимости в TTL, так как это всегда "последняя" цена.
-	err = rc.client.Set(ctx, key, priceJSON, 0).Err()
-	if err != nil {
-		return fmt.Errorf("failed to save latest price to Redis for %s %s: %w", price.Exchange, price.Symbol, err)
+	rc.conn = conn
+	rc.reader = bufio.NewReader(conn)
+
+	if rc.password != "" {
+		if err := rc.auth(); err != nil {
+			conn.Close()
+			return err
+		}
 	}
-	slog.Debug("Saved latest price", "key", key, "value", price.Value)
+
 	return nil
 }
 
-// GetLatestPrice получает самую последнюю цену для данной пары/биржи.
-func (rc *RedisCache) GetLatestPrice(ctx context.Context, symbol, exchange string) (*domain.Price, error) {
-	key := fmt.Sprintf(keyLatestPrice, exchange, symbol)
-	priceJSON, err := rc.client.Get(ctx, key).Result()
-	if err == redis.Nil {
-		return nil, nil // Цена не найдена
+func (rc *RedisCache) auth() error {
+	cmd := fmt.Sprintf("*2\r\n$4\r\nAUTH\r\n$%d\r\n%s\r\n", len(rc.password), rc.password)
+	if _, err := rc.conn.Write([]byte(cmd)); err != nil {
+		return err
 	}
+
+	resp, err := rc.reader.ReadString('\n')
 	if err != nil {
-		return nil, fmt.Errorf("failed to get latest price from Redis for %s %s: %w", exchange, symbol, err)
+		return err
 	}
-
-	var price domain.Price
-	if err := json.Unmarshal([]byte(priceJSON), &price); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal latest price from JSON: %w", err)
+	if !strings.HasPrefix(resp, "+OK") {
+		return fmt.Errorf("auth failed: %s", resp)
 	}
-	slog.Debug("Retrieved latest price", "key", key, "value", price.Value)
-	return &price, nil
-}
-
-// AddRawPrice добавляет "сырую" цену в Sorted Set для последующей агрегации.
-// Score будет timestamp'ом в миллисекундах.
-func (rc *RedisCache) AddRawPrice(ctx context.Context, price domain.Price) error {
-	key := fmt.Sprintf(keyRawPrices, price.Exchange, price.Symbol)
-	// Используем timestamp в миллисекундах как score
-	score := float64(price.Timestamp.UnixMilli())
-	// Значение также может быть JSON'ом Price
-	priceJSON, err := json.Marshal(price)
-	if err != nil {
-		return fmt.Errorf("failed to marshal raw price to JSON: %w", err)
-	}
-
-	z := redis.Z{
-		Score:  score,
-		Member: priceJSON,
-	}
-
-	err = rc.client.ZAdd(ctx, key, z).Err()
-	if err != nil {
-		return fmt.Errorf("failed to add raw price to Redis ZSET for %s %s: %w", price.Exchange, price.Symbol, err)
-	}
-	slog.Debug("Added raw price to Redis ZSET", "key", key, "score", score, "value", price.Value)
 	return nil
 }
 
-// GetRawPricesRange получает "сырые" цены за определенный временной диапазон для агрегации.
-// from и to должны быть в формате UnixMilli.
-func (rc *RedisCache) GetRawPricesRange(ctx context.Context, symbol, exchange string, from, to time.Time) ([]domain.Price, error) {
-	key := fmt.Sprintf(keyRawPrices, exchange, symbol)
-	minScore := strconv.FormatInt(from.UnixMilli(), 10)
-	maxScore := strconv.FormatInt(to.UnixMilli(), 10)
-
-	// ZRangeByScore returns members of a sorted set within a given score range.
-	// ZRangeByScoreOptions allows to specify offset and count for pagination.
-	zRangeArgs := &redis.ZRangeBy{
-		Min: minScore,
-		Max: maxScore,
-	}
-
-	members, err := rc.client.ZRangeByScore(ctx, key, zRangeArgs).Result()
+func (rc *RedisCache) SetPrice(ctx context.Context, price domain.Price) error {
+	data, err := json.Marshal(price)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get raw prices range from Redis for %s %s: %w", exchange, symbol, err)
+		return fmt.Errorf("failed to marshal price: %w", err)
 	}
 
-	var prices []domain.Price
-	for _, member := range members {
+	latestKey := fmt.Sprintf("latest:%s:%s", price.Symbol, price.Exchange)
+	timeseriesKey := fmt.Sprintf("prices:%s:%s", price.Symbol, price.Exchange)
+
+	// SET latest price
+	setCmd := fmt.Sprintf("*3\r\n$3\r\nSET\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n",
+		len(latestKey), latestKey,
+		len(data), data)
+
+	if _, err := rc.conn.Write([]byte(setCmd)); err != nil {
+		return rc.handleError(err)
+	}
+
+	// ZADD price to timeseries
+	score := fmt.Sprintf("%d", price.Timestamp.Unix())
+	zaddCmd := fmt.Sprintf("*4\r\n$4\r\nZADD\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n",
+		len(timeseriesKey), timeseriesKey,
+		len(score), score,
+		len(data), data)
+
+	if _, err := rc.conn.Write([]byte(zaddCmd)); err != nil {
+		return rc.handleError(err)
+	}
+
+	return nil
+}
+
+func (rc *RedisCache) GetLatestPrice(ctx context.Context, symbol string) (*domain.Price, error) {
+	pattern := fmt.Sprintf("latest:%s:*", symbol)
+	scanCmd := fmt.Sprintf("*2\r\n$4\r\nKEYS\r\n$%d\r\n%s\r\n", len(pattern), pattern)
+
+	if _, err := rc.conn.Write([]byte(scanCmd)); err != nil {
+		return nil, rc.handleError(err)
+	}
+
+	resp, err := rc.readArray()
+	if err != nil {
+		return nil, err
+	}
+
+	if len(resp) == 0 {
+		return nil, fmt.Errorf("no prices found for symbol %s", symbol)
+	}
+
+	// Get latest price from found keys
+	var latestPrice *domain.Price
+	var latestTime time.Time
+
+	for _, key := range resp {
+		getCmd := fmt.Sprintf("*2\r\n$3\r\nGET\r\n$%d\r\n%s\r\n", len(key), key)
+		if _, err := rc.conn.Write([]byte(getCmd)); err != nil {
+			continue
+		}
+
+		data, err := rc.readBulkString()
+		if err != nil {
+			continue
+		}
+
 		var price domain.Price
-		if err := json.Unmarshal([]byte(member), &price); err != nil {
-			slog.Error("Failed to unmarshal raw price from JSON in ZSET", "error", err, "member", member)
-			continue // Продолжаем обрабатывать другие элементы
+		if err := json.Unmarshal([]byte(data), &price); err != nil {
+			continue
+		}
+
+		if latestPrice == nil || price.Timestamp.After(latestTime) {
+			latestPrice = &price
+			latestTime = price.Timestamp
+		}
+	}
+
+	if latestPrice == nil {
+		return nil, fmt.Errorf("failed to get valid price for symbol %s", symbol)
+	}
+
+	return latestPrice, nil
+}
+
+func (rc *RedisCache) GetPricesInRange(ctx context.Context, symbol, exchange string, duration time.Duration) ([]domain.Price, error) {
+	timeseriesKey := fmt.Sprintf("prices:%s:%s", symbol, exchange)
+	min := fmt.Sprintf("%d", time.Now().Add(-duration).Unix())
+	max := fmt.Sprintf("%d", time.Now().Unix())
+
+	cmd := fmt.Sprintf("*4\r\n$12\r\nZRANGEBYSCORE\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n",
+		len(timeseriesKey), timeseriesKey,
+		len(min), min,
+		len(max), max)
+
+	if _, err := rc.conn.Write([]byte(cmd)); err != nil {
+		return nil, rc.handleError(err)
+	}
+
+	resp, err := rc.readArray()
+	if err != nil {
+		return nil, err
+	}
+
+	prices := make([]domain.Price, 0, len(resp))
+	for _, data := range resp {
+		var price domain.Price
+		if err := json.Unmarshal([]byte(data), &price); err != nil {
+			continue
 		}
 		prices = append(prices, price)
 	}
-	slog.Debug("Retrieved raw prices range from Redis ZSET", "key", key, "count", len(prices), "from", from, "to", to)
+
 	return prices, nil
 }
 
-// CleanOldRawPrices удаляет устаревшие "сырые" цены из кэша.
-// Удаляет все элементы с score меньше или равно UnixMilli timestamp'а `olderThan`.
-func (rc *RedisCache) CleanOldRawPrices(ctx context.Context, symbol, exchange string, olderThan time.Time) error {
-	key := fmt.Sprintf(keyRawPrices, exchange, symbol)
-	maxScore := strconv.FormatInt(olderThan.UnixMilli(), 10)
-
-	// ZRemRangeByScore removes all elements in the sorted set stored at key with a score between min and max (inclusive).
-	removedCount, err := rc.client.ZRemRangeByScore(ctx, key, "-inf", maxScore).Result()
+func (rc *RedisCache) handleError(err error) error {
 	if err != nil {
-		return fmt.Errorf("failed to clean old raw prices from Redis for %s %s: %w", exchange, symbol, err)
-	}
-	slog.Debug("Cleaned old raw prices from Redis ZSET", "key", key, "removed_count", removedCount, "older_than", olderThan)
-	return nil
-}
-
-// HealthCheck проверяет доступность кэша.
-func (rc *RedisCache) HealthCheck(ctx context.Context) error {
-	_, err := rc.client.Ping(ctx).Result()
-	if err != nil {
-		return fmt.Errorf("Redis health check failed: %w", err)
+		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+			if err := rc.connect(); err != nil {
+				return err
+			}
+		}
+		return err
 	}
 	return nil
 }
 
-// Close закрывает соединение с Redis.
+func (rc *RedisCache) readArray() ([]string, error) {
+	line, err := rc.reader.ReadString('\n')
+	if err != nil {
+		return nil, err
+	}
+
+	if !strings.HasPrefix(line, "*") {
+		return nil, fmt.Errorf("expected array, got: %s", line)
+	}
+
+	count, err := strconv.Atoi(strings.TrimSpace(line[1:]))
+	if err != nil {
+		return nil, err
+	}
+
+	result := make([]string, 0, count)
+	for i := 0; i < count; i++ {
+		str, err := rc.readBulkString()
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, str)
+	}
+
+	return result, nil
+}
+
+func (rc *RedisCache) readBulkString() (string, error) {
+	line, err := rc.reader.ReadString('\n')
+	if err != nil {
+		return "", err
+	}
+
+	if !strings.HasPrefix(line, "$") {
+		return "", fmt.Errorf("expected bulk string, got: %s", line)
+	}
+
+	length, err := strconv.Atoi(strings.TrimSpace(line[1:]))
+	if err != nil {
+		return "", err
+	}
+
+	if length == -1 {
+		return "", nil
+	}
+
+	data := make([]byte, length+2) // +2 for \r\n
+	if _, err := rc.reader.Read(data); err != nil {
+		return "", err
+	}
+
+	return string(data[:length]), nil
+}
+
 func (rc *RedisCache) Close() error {
-	if rc.client != nil {
-		return rc.client.Close()
+	if rc.conn != nil {
+		return rc.conn.Close()
 	}
 	return nil
 }

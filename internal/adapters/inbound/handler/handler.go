@@ -1,427 +1,215 @@
 package handler
 
 import (
-	"html/template"
-	"marketflow/internal/app"
-	"marketflow/internal/app/model"
-	"marketflow/pkg"
-	"marketflow/pkg/logger"
+	"encoding/json"
+	"fmt"
+	"marketflow/internal/domain"
 	"net/http"
 	"strings"
 	"time"
-
-	ports "marketflow/internal/ports/inbound"
 )
 
 type Handler struct {
-	svc       ports.APIPorts
-	templates *template.Template
-	logger    *logger.CustomLogger
+	cache   domain.CacheRepository
+	storage domain.StorageRepository
 }
 
-func NewHandler(svc ports.APIPorts, logger *logger.CustomLogger) (*Handler, error) {
-	tmpl := template.Must(template.ParseGlob("web/templates/*.html"))
+type ErrorResponse struct {
+	Error string `json:"error"`
+}
 
+type HealthResponse struct {
+	Status    string `json:"status"`
+	CacheOK   bool   `json:"cache_ok"`
+	StorageOK bool   `json:"storage_ok"`
+}
+
+func NewHandler(cache domain.CacheRepository, storage domain.StorageRepository) *Handler {
 	return &Handler{
-		svc:       svc,
-		templates: tmpl,
-		logger:    logger,
-	}, nil
+		cache:   cache,
+		storage: storage,
+	}
 }
 
-var idToAddr = map[string]string{
-	"exchange1": "exchange1:40101",
-	"exchange2": "exchange2:40102",
-	"exchange3": "exchange3:40103",
+func (h *Handler) GetLatestPrice(w http.ResponseWriter, r *http.Request) {
+	symbol := strings.TrimPrefix(r.URL.Path, "/prices/latest/")
+	exchange := r.URL.Query().Get("exchange")
+
+	price, err := h.cache.GetLatestPrice(r.Context(), symbol)
+	if err != nil {
+		h.respondWithError(w, http.StatusInternalServerError, fmt.Sprintf("Ошибка получения последней цены: %v", err))
+		return
+	}
+
+	if price == nil {
+		h.respondWithError(w, http.StatusNotFound, "Цена не найдена")
+		return
+	}
+
+	h.respondWithJSON(w, http.StatusOK, price)
 }
 
-var addrToID = map[string]string{
-	"exchange1:40101": "exchange1",
-	"exchange2:40102": "exchange2",
-	"exchange3:40103": "exchange3",
+func (h *Handler) GetHighestPrice(w http.ResponseWriter, r *http.Request) {
+	symbol := strings.TrimPrefix(r.URL.Path, "/prices/highest/")
+	exchange := r.URL.Query().Get("exchange")
+	period := r.URL.Query().Get("period")
+
+	if period == "" {
+		period = "1m" // период по умолчанию
+	}
+
+	duration, err := time.ParseDuration(period)
+	if err != nil {
+		h.respondWithError(w, http.StatusBadRequest, "Неверный формат периода")
+		return
+	}
+
+	prices, err := h.storage.GetAggregatedPrices(r.Context(), symbol, exchange, duration)
+	if err != nil {
+		h.respondWithError(w, http.StatusInternalServerError, fmt.Sprintf("Ошибка получения цен: %v", err))
+		return
+	}
+
+	if len(prices) == 0 {
+		h.respondWithError(w, http.StatusNotFound, "Цены не найдены")
+		return
+	}
+
+	highest := prices[0]
+	for _, p := range prices[1:] {
+		if p.MaxPrice > highest.MaxPrice {
+			highest = p
+		}
+	}
+
+	h.respondWithJSON(w, http.StatusOK, highest)
 }
 
-func (h *Handler) Index(w http.ResponseWriter, r *http.Request) {
-	h.logger.Info("Rendering index page")
-	if err := h.templates.ExecuteTemplate(w, "index.html", nil); err != nil {
-		h.logger.Error("Failed to render template: " + err.Error())
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+func (h *Handler) GetLowestPrice(w http.ResponseWriter, r *http.Request) {
+	symbol := strings.TrimPrefix(r.URL.Path, "/prices/lowest/")
+	exchange := r.URL.Query().Get("exchange")
+	period := r.URL.Query().Get("period")
+
+	if period == "" {
+		period = "1m"
+	}
+
+	duration, err := time.ParseDuration(period)
+	if err != nil {
+		h.respondWithError(w, http.StatusBadRequest, "Неверный формат периода")
+		return
+	}
+
+	prices, err := h.storage.GetAggregatedPrices(r.Context(), symbol, exchange, duration)
+	if err != nil {
+		h.respondWithError(w, http.StatusInternalServerError, fmt.Sprintf("Ошибка получения цен: %v", err))
+		return
+	}
+
+	if len(prices) == 0 {
+		h.respondWithError(w, http.StatusNotFound, "Цены не найдены")
+		return
+	}
+
+	lowest := prices[0]
+	for _, p := range prices[1:] {
+		if p.MinPrice < lowest.MinPrice {
+			lowest = p
+		}
+	}
+
+	h.respondWithJSON(w, http.StatusOK, lowest)
+}
+
+func (h *Handler) GetAveragePrice(w http.ResponseWriter, r *http.Request) {
+	symbol := strings.TrimPrefix(r.URL.Path, "/prices/average/")
+	exchange := r.URL.Query().Get("exchange")
+	period := r.URL.Query().Get("period")
+
+	if period == "" {
+		period = "1m"
+	}
+
+	duration, err := time.ParseDuration(period)
+	if err != nil {
+		h.respondWithError(w, http.StatusBadRequest, "Неверный формат периода")
+		return
+	}
+
+	prices, err := h.storage.GetAggregatedPrices(r.Context(), symbol, exchange, duration)
+	if err != nil {
+		h.respondWithError(w, http.StatusInternalServerError, fmt.Sprintf("Ошибка получения цен: %v", err))
+		return
+	}
+
+	if len(prices) == 0 {
+		h.respondWithError(w, http.StatusNotFound, "Цены не найдены")
+		return
+	}
+
+	var sum float64
+	for _, p := range prices {
+		sum += p.AveragePrice
+	}
+	average := sum / float64(len(prices))
+
+	response := domain.AggregatedPrice{
+		Symbol:       symbol,
+		Exchange:     exchange,
+		Timestamp:    time.Now(),
+		AveragePrice: average,
+	}
+
+	h.respondWithJSON(w, http.StatusOK, response)
+}
+
+func (h *Handler) SwitchMode(w http.ResponseWriter, r *http.Request) {
+	mode := strings.TrimPrefix(r.URL.Path, "/mode/")
+
+	switch mode {
+	case "test", "live":
+		h.respondWithJSON(w, http.StatusOK, map[string]string{"mode": mode})
+	default:
+		h.respondWithError(w, http.StatusBadRequest, "Неверный режим")
 	}
 }
 
 func (h *Handler) HealthCheck(w http.ResponseWriter, r *http.Request) {
-	h.logger.Info("Health check requested")
-
-	if err := h.svc.HealthCheck(); err != nil {
-		h.logger.Error("Health check failed", err)
-		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
-		return
+	response := HealthResponse{
+		Status:    "ok",
+		CacheOK:   true,
+		StorageOK: true,
 	}
 
-	h.logger.Info("Health check passed")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte("OK"))
-}
+	ctx := r.Context()
 
-func (h *Handler) SetTestMode(w http.ResponseWriter, r *http.Request) {
-	h.logger.Info("Switching to TEST mode")
-	h.svc.SetMode("test")
-	http.Redirect(w, r, "/", http.StatusSeeOther)
-}
-
-func (h *Handler) SetLiveMode(w http.ResponseWriter, r *http.Request) {
-	h.logger.Info("Switching to LIVE mode")
-	h.svc.SetMode("live")
-	http.Redirect(w, r, "/", http.StatusSeeOther)
-}
-
-func (h *Handler) LatestPrice(w http.ResponseWriter, r *http.Request) {
-	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-
-	var (
-		symbol   string
-		exchange string
-		data     *model.MarketData
-		err      error
-	)
-
-	if strReq := r.URL.Query().Get("period"); strReq != "" {
-		h.logger.Info("Period parameter is not applicable for LatestPrice")
-		pkg.WriteErrorJSON(w, http.StatusBadRequest, "Period parameter is not applicable for LatestPrice")
-		return
+	// Проверка кэша
+	if _, err := h.cache.GetLatestPrice(ctx, "BTCUSDT"); err != nil {
+		response.Status = "degraded"
+		response.CacheOK = false
 	}
 
-	switch len(parts) {
-	case 3:
-		symbol = strings.ToUpper(parts[2])
-
-		if err := validateSymbol(symbol); err != nil {
-			h.logger.Warn("Invalid symbol", "symbol", symbol)
-			pkg.WriteErrorJSON(w, http.StatusBadRequest, err.Error())
-			return
-		}
-
-		data, err = h.svc.GetLatestAggregate(r.Context(), symbol)
-
-	case 4:
-		exchange = parts[2]
-		exchange, err = validateExchange(exchange)
-		if err != nil {
-			h.logger.Warn("Invalid exchange", "exchange", parts[2])
-			pkg.WriteErrorJSON(w, http.StatusBadRequest, err.Error())
-			return
-		}
-
-		symbol = strings.ToUpper(parts[3])
-		if err := validateSymbol(symbol); err != nil {
-			h.logger.Warn("Invalid symbol", "symbol", symbol)
-			pkg.WriteErrorJSON(w, http.StatusBadRequest, err.Error())
-			return
-		}
-
-		data, err = h.svc.GetLatestByExchange(r.Context(), exchange, symbol)
-
-	default:
-		pkg.WriteErrorJSON(w, http.StatusBadRequest, "Invalid path")
-		return
+	// Проверка хранилища
+	if _, err := h.storage.GetAggregatedPrices(ctx, "BTCUSDT", "", time.Minute); err != nil {
+		response.Status = "degraded"
+		response.StorageOK = false
 	}
 
+	h.respondWithJSON(w, http.StatusOK, response)
+}
+
+func (h *Handler) respondWithError(w http.ResponseWriter, code int, message string) {
+	h.respondWithJSON(w, code, ErrorResponse{Error: message})
+}
+
+func (h *Handler) respondWithJSON(w http.ResponseWriter, code int, payload interface{}) {
+	response, err := json.Marshal(payload)
 	if err != nil {
-		if appErr, ok := app.IsAppError(err); ok {
-			h.logger.Warn("LatestPrice error", "symbol", symbol, "exchange", exchange, "error", appErr.Message)
-			pkg.WriteErrorJSON(w, appErr.Code, appErr.Message)
-			return
-		}
-
-		h.logger.Error("Unexpected error", "symbol", symbol, "exchange", exchange, "error", err)
-		pkg.WriteErrorJSON(w, http.StatusInternalServerError, "Internal server error")
+		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 
-	if shortID, ok := addrToID[data.Exchange]; ok {
-		data.Exchange = shortID
-	}
-
-	pkg.WriteJSON(w, http.StatusOK, data)
-}
-
-func (h *Handler) HighestPrice(w http.ResponseWriter, r *http.Request) {
-	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	query := r.URL.Query()
-
-	var (
-		symbol   string
-		exchange string
-		data     *model.MarketData
-		err      error
-	)
-
-	period, err := parsePeriod(query.Get("period"))
-	if err != nil {
-		h.logger.Warn("Invalid period", "error", err)
-		pkg.WriteErrorJSON(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	switch len(parts) {
-	case 3:
-		symbol = strings.ToUpper(parts[2])
-
-		if err := validateSymbol(symbol); err != nil {
-			h.logger.Warn("Invalid symbol", "symbol", symbol)
-			pkg.WriteErrorJSON(w, http.StatusBadRequest, err.Error())
-			return
-		}
-
-		if period > 0 {
-			data, err = h.svc.GetHighestByPeriod(r.Context(), "", symbol, period)
-		} else {
-			data, err = h.svc.GetHighestAggregate(r.Context(), symbol)
-		}
-
-	case 4:
-		exchange = parts[2]
-		exchange, err = validateExchange(exchange)
-		if err != nil {
-			h.logger.Warn("Invalid exchange", "exchange", parts[2])
-			pkg.WriteErrorJSON(w, http.StatusBadRequest, err.Error())
-			return
-		}
-
-		symbol = strings.ToUpper(parts[3])
-		if err := validateSymbol(symbol); err != nil {
-			h.logger.Warn("Invalid symbol", "symbol", symbol)
-			pkg.WriteErrorJSON(w, http.StatusBadRequest, err.Error())
-			return
-		}
-
-		if period > 0 {
-			data, err = h.svc.GetHighestByPeriod(r.Context(), exchange, symbol, period)
-		} else {
-			data, err = h.svc.GetHighestByExchange(r.Context(), exchange, symbol)
-		}
-
-	default:
-		pkg.WriteErrorJSON(w, http.StatusBadRequest, "Invalid path")
-		return
-	}
-
-	if err != nil {
-		if appErr, ok := app.IsAppError(err); ok {
-			h.logger.Warn("HighestPrice error", "symbol", symbol, "exchange", exchange, "error", appErr.Message)
-			pkg.WriteErrorJSON(w, appErr.Code, appErr.Message)
-			return
-		}
-
-		h.logger.Error("Unexpected error", "symbol", symbol, "exchange", exchange, "error", err)
-		pkg.WriteErrorJSON(w, http.StatusInternalServerError, "Internal server error")
-		return
-	}
-
-	if shortID, ok := addrToID[data.Exchange]; ok {
-		data.Exchange = shortID
-	}
-
-	pkg.WriteJSON(w, http.StatusOK, data)
-}
-
-func (h *Handler) LowestPrice(w http.ResponseWriter, r *http.Request) {
-	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	query := r.URL.Query()
-
-	var (
-		symbol   string
-		exchange string
-		data     *model.MarketData
-		err      error
-	)
-
-	period, err := parsePeriod(query.Get("period"))
-	if err != nil {
-		h.logger.Warn("Invalid period", "error", err)
-		pkg.WriteErrorJSON(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	switch len(parts) {
-	case 3:
-		symbol = strings.ToUpper(parts[2])
-
-		if err := validateSymbol(symbol); err != nil {
-			h.logger.Warn("Invalid symbol", "symbol", symbol)
-			pkg.WriteErrorJSON(w, http.StatusBadRequest, err.Error())
-			return
-		}
-
-		if period > 0 {
-			data, err = h.svc.GetLowestByPeriod(r.Context(), "", symbol, period)
-		} else {
-			data, err = h.svc.GetLowestAggregate(r.Context(), symbol)
-		}
-
-	case 4:
-		exchange = parts[2]
-		exchange, err = validateExchange(exchange)
-		if err != nil {
-			h.logger.Warn("Invalid exchange", "exchange", parts[2])
-			pkg.WriteErrorJSON(w, http.StatusBadRequest, err.Error())
-			return
-		}
-
-		symbol = strings.ToUpper(parts[3])
-		if err := validateSymbol(symbol); err != nil {
-			h.logger.Warn("Invalid symbol", "symbol", symbol)
-			pkg.WriteErrorJSON(w, http.StatusBadRequest, err.Error())
-			return
-		}
-
-		if period > 0 {
-			data, err = h.svc.GetLowestByPeriod(r.Context(), exchange, symbol, period)
-		} else {
-			data, err = h.svc.GetLowestByExchange(r.Context(), exchange, symbol)
-		}
-
-	default:
-		pkg.WriteErrorJSON(w, http.StatusBadRequest, "Invalid path")
-		return
-	}
-
-	if err != nil {
-		if appErr, ok := app.IsAppError(err); ok {
-			h.logger.Warn("LowestPrice error", "symbol", symbol, "exchange", exchange, "error", appErr.Message)
-			pkg.WriteErrorJSON(w, appErr.Code, appErr.Message)
-			return
-		}
-
-		h.logger.Error("Unexpected error", "symbol", symbol, "exchange", exchange, "error", err)
-		pkg.WriteErrorJSON(w, http.StatusInternalServerError, "Internal server error")
-		return
-	}
-
-	if shortID, ok := addrToID[data.Exchange]; ok {
-		data.Exchange = shortID
-	}
-
-	pkg.WriteJSON(w, http.StatusOK, data)
-}
-
-func (h *Handler) AveragePrice(w http.ResponseWriter, r *http.Request) {
-	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	query := r.URL.Query()
-
-	var (
-		symbol   string
-		exchange string
-		data     *model.MarketData
-		err      error
-	)
-
-	period, err := parsePeriod(query.Get("period"))
-	if err != nil {
-		h.logger.Warn("Invalid period", "error", err)
-		pkg.WriteErrorJSON(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	switch len(parts) {
-	case 3:
-		symbol = strings.ToUpper(parts[2])
-
-		if err := validateSymbol(symbol); err != nil {
-			h.logger.Warn("Invalid symbol", "symbol", symbol)
-			pkg.WriteErrorJSON(w, http.StatusBadRequest, err.Error())
-			return
-		}
-
-		if period > 0 {
-			h.logger.Info("Cannot get average by period without exchange")
-			pkg.WriteErrorJSON(w, http.StatusBadRequest, "Cannot get average by period without exchange")
-			return
-		}
-
-		data, err = h.svc.GetAverageAggregate(r.Context(), symbol)
-
-	case 4:
-		exchange = parts[2]
-		exchange, err = validateExchange(exchange)
-		if err != nil {
-			h.logger.Warn("Invalid exchange", "exchange", parts[2])
-			pkg.WriteErrorJSON(w, http.StatusBadRequest, err.Error())
-			return
-		}
-
-		symbol = strings.ToUpper(parts[3])
-		if err := validateSymbol(symbol); err != nil {
-			h.logger.Warn("Invalid symbol", "symbol", symbol)
-			pkg.WriteErrorJSON(w, http.StatusBadRequest, err.Error())
-			return
-		}
-
-		if period > 0 {
-			data, err = h.svc.GetAverageByPeriod(r.Context(), exchange, symbol, period)
-		} else {
-			data, err = h.svc.GetAverageByExchange(r.Context(), exchange, symbol)
-		}
-
-	default:
-		pkg.WriteErrorJSON(w, http.StatusBadRequest, "Invalid path")
-		return
-	}
-
-	if err != nil {
-		if appErr, ok := app.IsAppError(err); ok {
-			h.logger.Warn("AveragePrice error", "symbol", symbol, "exchange", exchange, "error", appErr.Message)
-			pkg.WriteErrorJSON(w, appErr.Code, appErr.Message)
-			return
-		}
-
-		h.logger.Error("Unexpected error", "symbol", symbol, "exchange", exchange, "error", err)
-		pkg.WriteErrorJSON(w, http.StatusInternalServerError, "Internal server error")
-		return
-	}
-
-	if shortID, ok := addrToID[data.Exchange]; ok {
-		data.Exchange = shortID
-	}
-
-	pkg.WriteJSON(w, http.StatusOK, data)
-}
-
-func validateSymbol(symbol string) error {
-	if symbol == "" {
-		return app.BadRequest("symbol is required")
-	}
-	if len(symbol) > 10 {
-		return app.BadRequest("symbol is too long")
-	}
-	for _, r := range symbol {
-		if !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9') {
-			return app.BadRequest("symbol must be alphanumeric")
-		}
-	}
-	return nil
-}
-
-func validateExchange(exchange string) (string, error) {
-	if exchange == "" {
-		return "", nil
-	}
-	if fullAddr, ok := idToAddr[strings.ToLower(exchange)]; ok {
-		return fullAddr, nil
-	}
-	return "", app.BadRequest("unknown exchange")
-}
-
-func parsePeriod(raw string) (time.Duration, error) {
-	if raw == "" {
-		return 0, nil
-	}
-	period, err := time.ParseDuration(raw)
-	if err != nil {
-		return 0, app.BadRequest("invalid period format")
-	}
-	if period <= 0 {
-		return 0, app.BadRequest("period must be positive")
-	}
-	return period, nil
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	w.Write(response)
 }
