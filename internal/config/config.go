@@ -8,26 +8,30 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Config - корневая структура для всей конфигурации приложения
 type Config struct {
 	App           AppConfig           `yaml:"app"`
-	Postgres      PostgresConfig      `yaml:"postgres"`
 	Redis         RedisConfig         `yaml:"redis"`
-	Exchanges     ExchangesConfig     `yaml:"exchanges"`
-	TestGenerator TestGeneratorConfig `yaml:"testGenerator"`
-	Log           LogConfig           `yaml:"log"`
+	Postgres      PostgresConfig      `yaml:"postgres"`
+	Exchanges     []ExchangeConfig    `yaml:"exchanges"`
+	TestGenerator TestGeneratorConfig `yaml:"test_generator"`
 }
 
-// AppConfig - конфигурация основных параметров приложения
 type AppConfig struct {
-	Port                      int           `yaml:"port"`
-	Mode                      string        `yaml:"mode"` // "live" or "test"
-	WorkerPoolSizePerExchange int           `yaml:"workerPoolSizePerExchange"`
-	AggregationInterval       time.Duration `yaml:"aggregationInterval"`
-	RedisRetentionDuration    time.Duration `yaml:"redisRetentionDuration"`
+	Port      int    `yaml:"port"`
+	Mode      string `yaml:"mode"`
+	LogLevel  string `yaml:"log_level"`
+	LogFormat string `yaml:"log_format"`
 }
 
-// PostgresConfig - конфигурация подключения к PostgreSQL
+type RedisConfig struct {
+	Host         string `yaml:"host"`
+	Port         int    `yaml:"port"`
+	Password     string `yaml:"password"`
+	DB           int    `yaml:"db"`
+	PoolSize     int    `yaml:"pool_size"`
+	MinIdleConns int    `yaml:"min_idle_conns"`
+}
+
 type PostgresConfig struct {
 	Host              string        `yaml:"host"`
 	Port              int           `yaml:"port"`
@@ -35,59 +39,52 @@ type PostgresConfig struct {
 	Password          string        `yaml:"password"`
 	DBName            string        `yaml:"dbname"`
 	SSLMode           string        `yaml:"sslmode"`
-	MaxConnections    int           `yaml:"maxConnections"`
-	MinConnections    int           `yaml:"minConnections"`
-	ConnectionTimeout time.Duration `yaml:"connectionTimeout"`
+	MaxConnections    int           `yaml:"max_connections"`
+	MinConnections    int           `yaml:"min_connections"`
+	ConnectionTimeout time.Duration `yaml:"connection_timeout"`
 }
 
-// RedisConfig - конфигурация подключения к Redis
-type RedisConfig struct {
-	Host        string        `yaml:"host"`
-	Port        int           `yaml:"port"`
-	Password    string        `yaml:"password"`
-	DB          int           `yaml:"db"`
-	PoolSize    int           `yaml:"poolSize"`
-	DialTimeout time.Duration `yaml:"dialTimeout"`
-}
-
-// ExchangesConfig - конфигурация для внешних бирж
-type ExchangesConfig struct {
-	Exchange1 ExchangeDetails `yaml:"exchange1"`
-	Exchange2 ExchangeDetails `yaml:"exchange2"`
-	Exchange3 ExchangeDetails `yaml:"exchange3"`
-}
-
-// ExchangeDetails - детали подключения к конкретной бирже
-type ExchangeDetails struct {
+type ExchangeConfig struct {
+	Name string `yaml:"name"`
 	Host string `yaml:"host"`
 	Port int    `yaml:"port"`
 }
 
-// TestGeneratorConfig - конфигурация для генератора тестовых данных
 type TestGeneratorConfig struct {
-	Host               string        `yaml:"host"`
-	Port               int           `yaml:"port"`
-	GenerationInterval time.Duration `yaml:"generationInterval"`
+	GenerationInterval time.Duration `yaml:"generation_interval"`
+	Symbols            []string      `yaml:"symbols"`
 }
 
-// LogConfig - конфигурация логирования
-type LogConfig struct {
-	Level  string `yaml:"level"`  // debug, info, warn, error
-	Format string `yaml:"format"` // text, json
-}
-
-// LoadConfig загружает конфигурацию из указанного файла
 func LoadConfig(path string) (*Config, error) {
-	configData, err := os.ReadFile(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read config file: %w", err)
+		return nil, fmt.Errorf("ошибка чтения файла конфигурации: %w", err)
 	}
 
 	var cfg Config
-	err = yaml.Unmarshal(configData, &cfg)
-	if err != nil {
-		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("ошибка разбора файла конфигурации: %w", err)
+	}
+
+	if err := validateConfig(&cfg); err != nil {
+		return nil, fmt.Errorf("ошибка валидации конфигурации: %w", err)
 	}
 
 	return &cfg, nil
+}
+
+func validateConfig(cfg *Config) error {
+	if cfg.App.Port <= 0 {
+		return fmt.Errorf("некорректный порт приложения")
+	}
+
+	if cfg.App.Mode != "test" && cfg.App.Mode != "live" {
+		return fmt.Errorf("некорректный режим работы: %s", cfg.App.Mode)
+	}
+
+	if len(cfg.TestGenerator.Symbols) == 0 {
+		return fmt.Errorf("не указаны символы для тестового генератора")
+	}
+
+	return nil
 }

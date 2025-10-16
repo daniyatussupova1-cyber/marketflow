@@ -1,0 +1,14 @@
+.git
+.gitignore
+.dockerignore
+Dockerfile
+docker-compose*
+*.md
+tmp/
+.env*
+*.log
+dist/
+vendor/
+.idea/
+.vscode/
+*.test
