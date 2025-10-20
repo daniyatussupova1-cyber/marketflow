@@ -16,6 +16,7 @@ import (
 	"marketflow/internal/domain"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -83,6 +84,8 @@ type Application struct {
 	currentMode    string
 	cancelExchange context.CancelFunc
 	modeHandler    *handler.ModeHandler
+	mu             sync.RWMutex
+	mainCtx        context.Context
 }
 
 func NewApplication(cfg *config.Config, cache *redis.Client, storage *postgres.PostgresRepository) *Application {
@@ -95,8 +98,10 @@ func NewApplication(cfg *config.Config, cache *redis.Client, storage *postgres.P
 }
 
 func (app *Application) Start(ctx context.Context) error {
+	app.mainCtx = ctx
+
 	h := handler.NewHandler(app.cache, app.storage)
-	app.modeHandler = handler.NewModeHandler(app.cache, app.storage, app.cfg)
+	app.modeHandler = handler.NewModeHandler(app.cache, app.storage, app.cfg, app.RestartDataCollection)
 	h.SetModeHandler(app.modeHandler)
 
 	app.server = transport.NewServer(app.cfg.App.Port, h)
@@ -114,6 +119,23 @@ func (app *Application) Start(ctx context.Context) error {
 	return nil
 }
 
+func (app *Application) RestartDataCollection(newMode string) error {
+	app.mu.Lock()
+	defer app.mu.Unlock()
+
+	slog.Info("Restarting data collection", "old_mode", app.currentMode, "new_mode", newMode)
+
+	if app.cancelExchange != nil {
+		app.cancelExchange()
+		time.Sleep(1 * time.Second)
+	}
+
+	app.currentMode = newMode
+	app.cfg.App.Mode = newMode
+
+	return app.startDataCollection(app.mainCtx)
+}
+
 func (app *Application) startDataCollection(ctx context.Context) error {
 	exchangeCtx, cancel := context.WithCancel(ctx)
 	app.cancelExchange = cancel
@@ -121,24 +143,25 @@ func (app *Application) startDataCollection(ctx context.Context) error {
 	var sources []domain.ExchangeSource
 
 	if app.currentMode == "live" {
+		slog.Info("Starting LIVE mode with real exchanges")
 		sources = []domain.ExchangeSource{
-			exchange.NewLiveExchange("exchange1", "localhost", 40101),
-			exchange.NewLiveExchange("exchange2", "localhost", 40102),
-			exchange.NewLiveExchange("exchange3", "localhost", 40103),
+			exchange.NewLiveExchange("live-exchange1", "localhost", 40101),
+			exchange.NewLiveExchange("live-exchange2", "localhost", 40102),
+			exchange.NewLiveExchange("live-exchange3", "localhost", 40103),
 		}
 	} else {
+		slog.Info("Starting TEST mode with generators")
 		testCfg := config.TestGeneratorConfig{
 			GenerationInterval: 100 * time.Millisecond,
 			Symbols:            []string{"BTCUSDT", "DOGEUSDT", "TONUSDT", "SOLUSDT", "ETHUSDT"},
 		}
 		sources = []domain.ExchangeSource{
-			exchange.NewTestGenerator("exchange1", testCfg),
-			exchange.NewTestGenerator("exchange2", testCfg),
-			exchange.NewTestGenerator("exchange3", testCfg),
+			exchange.NewTestGenerator("test-exchange1", testCfg),
+			exchange.NewTestGenerator("test-exchange2", testCfg),
+			exchange.NewTestGenerator("test-exchange3", testCfg),
 		}
 	}
 
-	// aggregatedChan := make(chan domain.Price, 1000)
 	var fanInInputs []<-chan domain.Price
 
 	for _, source := range sources {
@@ -184,9 +207,13 @@ func (app *Application) startDataCollection(ctx context.Context) error {
 }
 
 func (app *Application) processPrice(price domain.Price) domain.Price {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
 	if err := app.cache.SetPrice(ctx, price); err != nil {
-		slog.Error("Failed to cache price", "symbol", price.Symbol, "error", err)
+		slog.Error("Failed to cache price", "symbol", price.Symbol, "exchange", price.Exchange, "error", err)
+	} else {
+		slog.Debug("Price cached", "symbol", price.Symbol, "exchange", price.Exchange, "value", price.Value)
 	}
 	return price
 }
@@ -199,8 +226,13 @@ func (app *Application) collectAndAggregate(ctx context.Context, priceChan <-cha
 	for {
 		select {
 		case <-ctx.Done():
+			slog.Info("Stopping price collection and aggregation")
 			return
-		case price := <-priceChan:
+		case price, ok := <-priceChan:
+			if !ok {
+				slog.Info("Price channel closed")
+				return
+			}
 			key := fmt.Sprintf("%s:%s", price.Symbol, price.Exchange)
 			priceBuffer[key] = append(priceBuffer[key], price)
 		case <-ticker.C:
