@@ -4,49 +4,42 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"log"
 	"log/slog"
-	"marketflow/internal/adapters/exchange"
-	"marketflow/internal/adapters/postgres"
-	"marketflow/internal/adapters/redis"
+	"marketflow/internal/adapters/inbound/handler"
+	"marketflow/internal/adapters/inbound/transport"
+	"marketflow/internal/adapters/outbound/exchange"
+	"marketflow/internal/adapters/outbound/postgres"
+	"marketflow/internal/adapters/outbound/redis"
 	"marketflow/internal/concurrency"
 	"marketflow/internal/config"
 	"marketflow/internal/domain"
-	"marketflow/internal/transport"
 	"os"
 	"os/signal"
-	"strings"
-	"sync"
 	"syscall"
 	"time"
 )
 
 func main() {
-	configPath := flag.String("config", "config.yaml", "Path to the configuration file")
-	port := flag.Int("port", 0, "Port number for the HTTP server (overrides config)")
-	help := flag.Bool("help", false, "Display usage information")
+	helpFlag := flag.Bool("help", false, "Show usage information")
+	portFlag := flag.Int("port", 0, "Port number")
 	flag.Parse()
 
-	if *help {
+	if *helpFlag {
 		printUsage()
-		os.Exit(0)
+		return
 	}
 
-	cfg, err := config.LoadConfig(*configPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error loading configuration: %v\n", err)
-		os.Exit(1)
+	cfg := loadConfigFromEnv()
+	if *portFlag > 0 {
+		cfg.App.Port = *portFlag
 	}
 
-	if *port != 0 {
-		cfg.App.Port = *port
-	}
-
-	initLogging(cfg.Log.Level, cfg.Log.Format)
+	initLogging(cfg.App.LogLevel)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Signal handling
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
@@ -55,76 +48,281 @@ func main() {
 		cancel()
 	}()
 
-	// Initialize databases
 	redisClient, err := redis.NewClient(cfg.Redis)
 	if err != nil {
-		slog.Error("Failed to initialize Redis", "error", err)
-		os.Exit(1)
+		log.Fatalf("Failed to initialize Redis: %v", err)
 	}
 	defer redisClient.Close()
+	slog.Info("Redis connected successfully")
 
-	postgresClient, err := postgres.NewClient(cfg.Postgres)
+	postgresClient, err := postgres.NewPostgresRepository(cfg.Postgres)
 	if err != nil {
-		slog.Error("Failed to initialize PostgreSQL", "error", err)
-		os.Exit(1)
+		log.Fatalf("Failed to initialize PostgreSQL: %v", err)
 	}
 	defer postgresClient.Close()
+	slog.Info("PostgreSQL connected successfully")
 
-	// Create market data pipeline
-	priceChan := make(chan domain.Price, 100)
-	wg := &sync.WaitGroup{}
-
-	// Initialize market data source (exchange or test generator)
-	var marketDataSource exchange.DataSource
-	if cfg.App.Mode == "test" {
-		marketDataSource = exchange.NewTestGenerator(cfg.TestGenerator)
-	} else {
-		marketDataSource = exchange.NewLiveExchange(cfg.Exchanges)
+	app := NewApplication(cfg, redisClient, postgresClient)
+	if err := app.Start(ctx); err != nil {
+		log.Fatalf("Failed to start application: %v", err)
 	}
 
-	// Start market data fetching
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if err := marketDataSource.StartFetching(ctx, priceChan); err != nil {
-			slog.Error("Market data fetching failed", "error", err)
-			cancel()
-		}
-	}()
+	slog.Info("MarketFlow started successfully", "port", cfg.App.Port, "mode", cfg.App.Mode)
 
-	// Initialize HTTP server
-	server := transport.NewHTTPServer(cfg.App.Port, redisClient, postgresClient)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if err := server.Start(); err != nil {
-			slog.Error("HTTP server failed", "error", err)
-			cancel()
-		}
-	}()
-
-	// Wait for shutdown
 	<-ctx.Done()
-	slog.Info("Shutting down application...")
-
-	// Wait for all goroutines to finish
-	wg.Wait()
+	slog.Info("Shutting down gracefully...")
+	app.Stop()
+	time.Sleep(2 * time.Second)
 }
 
-func printUsage() {
-	fmt.Println("Usage:")
-	fmt.Println("  marketflow [--config <path>] [--port <N>]")
-	fmt.Println("  marketflow --help")
-	fmt.Println()
-	fmt.Println("Options:")
-	fmt.Println("  --config <path>  Path to the configuration file (default: config.yaml)")
-	fmt.Println("  --port <N>       Port number for the HTTP server (overrides config)")
-	fmt.Println("  --help           Display this help message")
+type Application struct {
+	cfg            *config.Config
+	cache          *redis.Client
+	storage        *postgres.PostgresRepository
+	server         *transport.Server
+	currentMode    string
+	cancelExchange context.CancelFunc
+	modeHandler    *handler.ModeHandler
 }
 
-func initLogging(level, format string) {
+func NewApplication(cfg *config.Config, cache *redis.Client, storage *postgres.PostgresRepository) *Application {
+	return &Application{
+		cfg:         cfg,
+		cache:       cache,
+		storage:     storage,
+		currentMode: cfg.App.Mode,
+	}
+}
+
+func (app *Application) Start(ctx context.Context) error {
+	h := handler.NewHandler(app.cache, app.storage)
+	app.modeHandler = handler.NewModeHandler(app.cache, app.storage, app.cfg)
+	h.SetModeHandler(app.modeHandler)
+
+	app.server = transport.NewServer(app.cfg.App.Port, h)
+
+	go func() {
+		if err := app.server.Start(); err != nil {
+			slog.Error("HTTP server error", "error", err)
+		}
+	}()
+
+	if err := app.startDataCollection(ctx); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func (app *Application) startDataCollection(ctx context.Context) error {
+	exchangeCtx, cancel := context.WithCancel(ctx)
+	app.cancelExchange = cancel
+
+	var sources []domain.ExchangeSource
+
+	if app.currentMode == "live" {
+		sources = []domain.ExchangeSource{
+			exchange.NewLiveExchange("exchange1", "localhost", 40101),
+			exchange.NewLiveExchange("exchange2", "localhost", 40102),
+			exchange.NewLiveExchange("exchange3", "localhost", 40103),
+		}
+	} else {
+		testCfg := config.TestGeneratorConfig{
+			GenerationInterval: 100 * time.Millisecond,
+			Symbols:            []string{"BTCUSDT", "DOGEUSDT", "TONUSDT", "SOLUSDT", "ETHUSDT"},
+		}
+		sources = []domain.ExchangeSource{
+			exchange.NewTestGenerator("exchange1", testCfg),
+			exchange.NewTestGenerator("exchange2", testCfg),
+			exchange.NewTestGenerator("exchange3", testCfg),
+		}
+	}
+
+	// aggregatedChan := make(chan domain.Price, 1000)
+	var fanInInputs []<-chan domain.Price
+
+	for _, source := range sources {
+		sourceChan := make(chan domain.Price, 100)
+
+		go func(src domain.ExchangeSource, ch chan domain.Price) {
+			if err := src.StartFetching(exchangeCtx, ch); err != nil {
+				slog.Error("Exchange fetch error", "exchange", src.GetName(), "error", err)
+			}
+		}(source, sourceChan)
+
+		fanOut := concurrency.NewFanOutDistributor(
+			source.GetName()+"-fanout",
+			sourceChan,
+			5,
+			50,
+		)
+		fanOut.Start(exchangeCtx)
+
+		outputChans := fanOut.GetOutputChannels()
+		workerOutputChan := make(chan domain.Price, 500)
+
+		for i, ch := range outputChans {
+			workerPool := concurrency.NewWorkerPool(
+				fmt.Sprintf("%s-worker-%d", source.GetName(), i),
+				1,
+				ch,
+				workerOutputChan,
+				app.processPrice,
+			)
+			workerPool.Start(exchangeCtx)
+		}
+
+		fanInInputs = append(fanInInputs, workerOutputChan)
+	}
+
+	fanIn := concurrency.NewFanInAggregator("global-fanin", fanInInputs, 1000)
+	fanIn.Start(exchangeCtx)
+
+	go app.collectAndAggregate(exchangeCtx, fanIn.GetOutputChannel())
+
+	return nil
+}
+
+func (app *Application) processPrice(price domain.Price) domain.Price {
+	ctx := context.Background()
+	if err := app.cache.SetPrice(ctx, price); err != nil {
+		slog.Error("Failed to cache price", "symbol", price.Symbol, "error", err)
+	}
+	return price
+}
+
+func (app *Application) collectAndAggregate(ctx context.Context, priceChan <-chan domain.Price) {
+	priceBuffer := make(map[string][]domain.Price)
+	ticker := time.NewTicker(1 * time.Minute)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case price := <-priceChan:
+			key := fmt.Sprintf("%s:%s", price.Symbol, price.Exchange)
+			priceBuffer[key] = append(priceBuffer[key], price)
+		case <-ticker.C:
+			app.aggregateAndSave(ctx, priceBuffer)
+			priceBuffer = make(map[string][]domain.Price)
+		}
+	}
+}
+
+func (app *Application) aggregateAndSave(ctx context.Context, priceBuffer map[string][]domain.Price) {
+	var aggregatedPrices []domain.AggregatedPrice
+
+	for key, prices := range priceBuffer {
+		if len(prices) == 0 {
+			continue
+		}
+
+		var sum, min, max float64
+		min = prices[0].Value
+		max = prices[0].Value
+
+		for _, p := range prices {
+			sum += p.Value
+			if p.Value < min {
+				min = p.Value
+			}
+			if p.Value > max {
+				max = p.Value
+			}
+		}
+
+		avg := sum / float64(len(prices))
+
+		aggregatedPrices = append(aggregatedPrices, domain.AggregatedPrice{
+			Symbol:       prices[0].Symbol,
+			Exchange:     prices[0].Exchange,
+			Timestamp:    time.Now(),
+			AveragePrice: avg,
+			MinPrice:     min,
+			MaxPrice:     max,
+		})
+
+		slog.Info("Aggregated prices",
+			"key", key,
+			"count", len(prices),
+			"avg", avg,
+			"min", min,
+			"max", max)
+	}
+
+	if len(aggregatedPrices) > 0 {
+		if err := app.storage.SaveAggregatedPrices(ctx, aggregatedPrices); err != nil {
+			slog.Error("Failed to save aggregated prices", "error", err)
+		} else {
+			slog.Info("Saved aggregated prices to PostgreSQL", "count", len(aggregatedPrices))
+		}
+	}
+}
+
+func (app *Application) Stop() {
+	if app.cancelExchange != nil {
+		app.cancelExchange()
+	}
+	if app.server != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		app.server.Stop(ctx)
+	}
+}
+
+func loadConfigFromEnv() *config.Config {
+	return &config.Config{
+		App: config.AppConfig{
+			Port:      getEnvAsInt("APP_PORT", 8080),
+			Mode:      getEnv("APP_MODE", "test"),
+			LogLevel:  getEnv("LOG_LEVEL", "info"),
+			LogFormat: getEnv("LOG_FORMAT", "text"),
+		},
+		Redis: config.RedisConfig{
+			Host:         getEnv("REDIS_HOST", "localhost"),
+			Port:         getEnvAsInt("REDIS_PORT", 6379),
+			Password:     getEnv("REDIS_PASSWORD", ""),
+			DB:           getEnvAsInt("REDIS_DB", 0),
+			PoolSize:     getEnvAsInt("REDIS_POOL_SIZE", 10),
+			MinIdleConns: getEnvAsInt("REDIS_MIN_IDLE_CONNS", 5),
+		},
+		Postgres: config.PostgresConfig{
+			Host:              getEnv("DB_HOST", "localhost"),
+			Port:              getEnvAsInt("DB_PORT", 5432),
+			User:              getEnv("DB_USER", "postgres"),
+			Password:          getEnv("DB_PASSWORD", "postgres"),
+			DBName:            getEnv("DB_NAME", "marketflow"),
+			SSLMode:           getEnv("DB_SSLMODE", "disable"),
+			MaxConnections:    getEnvAsInt("DB_MAX_CONNECTIONS", 25),
+			MinConnections:    getEnvAsInt("DB_MIN_CONNECTIONS", 5),
+			ConnectionTimeout: time.Duration(getEnvAsInt("DB_CONNECTION_TIMEOUT", 10)) * time.Second,
+		},
+	}
+}
+
+func getEnv(key, defaultValue string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	return defaultValue
+}
+
+func getEnvAsInt(key string, defaultValue int) int {
+	valueStr := os.Getenv(key)
+	if valueStr == "" {
+		return defaultValue
+	}
+	var value int
+	if _, err := fmt.Sscanf(valueStr, "%d", &value); err != nil {
+		return defaultValue
+	}
+	return value
+}
+
+func initLogging(level string) {
 	var logLevel slog.Level
-	switch strings.ToLower(level) {
+	switch level {
 	case "debug":
 		logLevel = slog.LevelDebug
 	case "info":
@@ -137,18 +335,17 @@ func initLogging(level, format string) {
 		logLevel = slog.LevelInfo
 	}
 
-	var handler slog.Handler
-	if format == "json" {
-		handler = slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
-			AddSource: true,
-			Level:     logLevel,
-		})
-	} else {
-		handler = slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
-			AddSource: true,
-			Level:     logLevel,
-		})
-	}
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
+		Level: logLevel,
+	}))
+	slog.SetDefault(logger)
+}
 
-	slog.SetDefault(slog.New(handler))
+func printUsage() {
+	fmt.Println(`Usage:
+  marketflow [--port <N>]
+  marketflow --help
+
+Options:
+  --port N     Port number`)
 }
