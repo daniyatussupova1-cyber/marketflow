@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"marketflow/internal/config"
 	"marketflow/internal/domain"
 	"time"
@@ -15,14 +14,22 @@ import (
 const (
 	createTableSQL = `
     CREATE TABLE IF NOT EXISTS market_data (
+        id BIGSERIAL PRIMARY KEY,
         pair_name VARCHAR(20) NOT NULL,
         exchange VARCHAR(50) NOT NULL,
         timestamp TIMESTAMP NOT NULL,
         average_price DECIMAL(20,8) NOT NULL,
         min_price DECIMAL(20,8) NOT NULL,
         max_price DECIMAL(20,8) NOT NULL,
-        PRIMARY KEY (pair_name, exchange, timestamp)
+        UNIQUE(pair_name, exchange, timestamp)
     )`
+
+	createIndexesSQL = `
+    CREATE INDEX IF NOT EXISTS idx_market_data_pair_name ON market_data(pair_name);
+    CREATE INDEX IF NOT EXISTS idx_market_data_exchange ON market_data(exchange);
+    CREATE INDEX IF NOT EXISTS idx_market_data_timestamp ON market_data(timestamp DESC);
+    CREATE INDEX IF NOT EXISTS idx_market_data_pair_exchange_time ON market_data(pair_name, exchange, timestamp DESC);
+    `
 
 	insertSQL = `
     INSERT INTO market_data (pair_name, exchange, timestamp, average_price, min_price, max_price)
@@ -72,10 +79,14 @@ func NewPostgresRepository(cfg config.PostgresConfig) (*PostgresRepository, erro
 		return nil, fmt.Errorf("failed to ping PostgreSQL: %w", err)
 	}
 
-	// Создаем таблицу если её нет
 	if _, err := pool.Exec(ctx, createTableSQL); err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("failed to create table: %w", err)
+	}
+
+	if _, err := pool.Exec(ctx, createIndexesSQL); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("failed to create indexes: %w", err)
 	}
 
 	return &PostgresRepository{pool: pool}, nil
@@ -152,6 +163,74 @@ func (pr *PostgresRepository) GetAggregatedPrices(ctx context.Context, symbol, e
 	}
 
 	return prices, nil
+}
+
+func (pr *PostgresRepository) GetHighestPrice(ctx context.Context, symbol, exchange string, duration time.Duration) (*domain.Price, error) {
+	prices, err := pr.GetAggregatedPrices(ctx, symbol, exchange, duration)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(prices) == 0 {
+		return nil, fmt.Errorf("no prices found")
+	}
+
+	highest := prices[0]
+	for _, p := range prices[1:] {
+		if p.MaxPrice > highest.MaxPrice {
+			highest = p
+		}
+	}
+
+	return &domain.Price{
+		Symbol:    highest.Symbol,
+		Value:     highest.MaxPrice,
+		Exchange:  highest.Exchange,
+		Timestamp: highest.Timestamp,
+	}, nil
+}
+
+func (pr *PostgresRepository) GetLowestPrice(ctx context.Context, symbol, exchange string, duration time.Duration) (*domain.Price, error) {
+	prices, err := pr.GetAggregatedPrices(ctx, symbol, exchange, duration)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(prices) == 0 {
+		return nil, fmt.Errorf("no prices found")
+	}
+
+	lowest := prices[0]
+	for _, p := range prices[1:] {
+		if p.MinPrice < lowest.MinPrice {
+			lowest = p
+		}
+	}
+
+	return &domain.Price{
+		Symbol:    lowest.Symbol,
+		Value:     lowest.MinPrice,
+		Exchange:  lowest.Exchange,
+		Timestamp: lowest.Timestamp,
+	}, nil
+}
+
+func (pr *PostgresRepository) GetAveragePrice(ctx context.Context, symbol, exchange string, duration time.Duration) (float64, error) {
+	prices, err := pr.GetAggregatedPrices(ctx, symbol, exchange, duration)
+	if err != nil {
+		return 0, err
+	}
+
+	if len(prices) == 0 {
+		return 0, fmt.Errorf("no prices found")
+	}
+
+	var sum float64
+	for _, p := range prices {
+		sum += p.AveragePrice
+	}
+
+	return sum / float64(len(prices)), nil
 }
 
 func (pr *PostgresRepository) Close() {
