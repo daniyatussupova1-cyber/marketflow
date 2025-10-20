@@ -145,9 +145,9 @@ func (app *Application) startDataCollection(ctx context.Context) error {
 	if app.currentMode == "live" {
 		slog.Info("Starting LIVE mode with real exchanges")
 		sources = []domain.ExchangeSource{
-			exchange.NewLiveExchange("live-exchange1", "localhost", 40101),
-			exchange.NewLiveExchange("live-exchange2", "localhost", 40102),
-			exchange.NewLiveExchange("live-exchange3", "localhost", 40103),
+			exchange.NewLiveExchange("live-exchange1", "exchange1", 40101),
+			exchange.NewLiveExchange("live-exchange2", "exchange2", 40102),
+			exchange.NewLiveExchange("live-exchange3", "exchange3", 40103),
 		}
 	} else {
 		slog.Info("Starting TEST mode with generators")

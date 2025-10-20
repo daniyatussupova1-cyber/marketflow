@@ -36,6 +36,45 @@ services:
     networks:
       - marketflow-net
 
+  exchange1:
+    image: exchange1
+    ports:
+      - "40101:40101"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "40101"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+    networks:
+      - marketflow-net
+
+  exchange2:
+    image: exchange2
+    ports:
+      - "40102:40102"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "40102"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+    networks:
+      - marketflow-net
+
+  exchange3:
+    image: exchange3
+    ports:
+      - "40103:40103"
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "40103"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+    networks:
+      - marketflow-net
+
   marketflow:
     build:
       context: .
@@ -48,6 +87,12 @@ services:
       redis:
         condition: service_healthy
       postgres:
+        condition: service_healthy
+      exchange1:
+        condition: service_healthy
+      exchange2:
+        condition: service_healthy
+      exchange3:
         condition: service_healthy
     restart: unless-stopped
     networks:
