@@ -25,6 +25,10 @@ func NewClient(cfg config.RedisConfig) (*Client, error) {
 		DB:           cfg.DB,
 		PoolSize:     cfg.PoolSize,
 		MinIdleConns: cfg.MinIdleConns,
+		MaxRetries:   3,
+		DialTimeout:  5 * time.Second,
+		ReadTimeout:  3 * time.Second,
+		WriteTimeout: 3 * time.Second,
 	}
 
 	client := redis.NewClient(opts)
@@ -40,9 +44,7 @@ func NewClient(cfg config.RedisConfig) (*Client, error) {
 	return &Client{client: client}, nil
 }
 
-// SetPrice сохраняет цену в Redis
 func (c *Client) SetPrice(ctx context.Context, price domain.Price) error {
-	// Используем микросекунды для уникальности ключа
 	key := fmt.Sprintf("price:%s:%s:%d", price.Symbol, price.Exchange, price.Timestamp.UnixNano())
 
 	data, err := json.Marshal(price)
@@ -50,7 +52,6 @@ func (c *Client) SetPrice(ctx context.Context, price domain.Price) error {
 		return fmt.Errorf("failed to marshal price: %w", err)
 	}
 
-	// TTL 2 минуты для хранения истории
 	if err := c.client.Set(ctx, key, data, 2*time.Minute).Err(); err != nil {
 		return fmt.Errorf("failed to set price in Redis: %w", err)
 	}
@@ -58,7 +59,6 @@ func (c *Client) SetPrice(ctx context.Context, price domain.Price) error {
 	return nil
 }
 
-// GetLatestPrice возвращает самую свежую цену для символа из любого exchange
 func (c *Client) GetLatestPrice(ctx context.Context, symbol string) (*domain.Price, error) {
 	pattern := fmt.Sprintf("price:%s:*", symbol)
 
@@ -77,11 +77,16 @@ func (c *Client) GetLatestPrice(ctx context.Context, symbol string) (*domain.Pri
 	for _, key := range keys {
 		data, err := c.client.Get(ctx, key).Result()
 		if err != nil {
+			if err == redis.Nil {
+				continue
+			}
+			slog.Debug("Failed to get key", "key", key, "error", err)
 			continue
 		}
 
 		var price domain.Price
 		if err := json.Unmarshal([]byte(data), &price); err != nil {
+			slog.Debug("Failed to unmarshal price", "key", key, "error", err)
 			continue
 		}
 
@@ -98,7 +103,6 @@ func (c *Client) GetLatestPrice(ctx context.Context, symbol string) (*domain.Pri
 	return latestPrice, nil
 }
 
-// GetLatestPriceByExchange возвращает последнюю цену для символа с конкретного exchange
 func (c *Client) GetLatestPriceByExchange(ctx context.Context, symbol, exchange string) (*domain.Price, error) {
 	pattern := fmt.Sprintf("price:%s:%s:*", symbol, exchange)
 
@@ -117,6 +121,9 @@ func (c *Client) GetLatestPriceByExchange(ctx context.Context, symbol, exchange 
 	for _, key := range keys {
 		data, err := c.client.Get(ctx, key).Result()
 		if err != nil {
+			if err == redis.Nil {
+				continue
+			}
 			continue
 		}
 
@@ -138,7 +145,6 @@ func (c *Client) GetLatestPriceByExchange(ctx context.Context, symbol, exchange 
 	return latestPrice, nil
 }
 
-// GetPricesInRange возвращает все цены за указанный период
 func (c *Client) GetPricesInRange(ctx context.Context, symbol, exchange string, duration time.Duration) ([]domain.Price, error) {
 	var pattern string
 	if exchange != "" {
@@ -164,22 +170,23 @@ func (c *Client) GetPricesInRange(ctx context.Context, symbol, exchange string, 
 	for _, key := range keys {
 		data, err := c.client.Get(ctx, key).Result()
 		if err != nil {
+			if err == redis.Nil {
+				continue
+			}
 			continue
 		}
 
 		var price domain.Price
 		if err := json.Unmarshal([]byte(data), &price); err != nil {
-			slog.Warn("Failed to unmarshal price", "key", key, "error", err)
+			slog.Debug("Failed to unmarshal price", "key", key, "error", err)
 			continue
 		}
 
-		// Фильтруем по времени: цена должна быть после cutoffTime и не в будущем
 		if price.Timestamp.After(cutoffTime) && !price.Timestamp.After(now) {
 			prices = append(prices, price)
 		}
 	}
 
-	// Сортируем по времени (новые первые)
 	sort.Slice(prices, func(i, j int) bool {
 		return prices[i].Timestamp.After(prices[j].Timestamp)
 	})
@@ -189,16 +196,14 @@ func (c *Client) GetPricesInRange(ctx context.Context, symbol, exchange string, 
 		"exchange", exchange,
 		"duration", duration,
 		"total_keys", len(keys),
-		"filtered_prices", len(prices),
-		"cutoff", cutoffTime.Format(time.RFC3339))
+		"filtered_prices", len(prices))
 
 	return prices, nil
 }
 
-// scanKeys использует SCAN вместо KEYS для безопасного получения ключей
 func (c *Client) scanKeys(ctx context.Context, pattern string) ([]string, error) {
 	var keys []string
-	iter := c.client.Scan(ctx, 0, pattern, 0).Iterator()
+	iter := c.client.Scan(ctx, 0, pattern, 100).Iterator()
 
 	for iter.Next(ctx) {
 		keys = append(keys, iter.Val())
