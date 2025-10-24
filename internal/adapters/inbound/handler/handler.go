@@ -92,11 +92,11 @@ func (h *Handler) GetLatestPrice(w http.ResponseWriter, r *http.Request) {
 
 	// Fallback to PostgreSQL if Redis fails
 	if err != nil {
-		slog.Warn("Redis unavailable, falling back to PostgreSQL", 
-			"symbol", symbol, 
+		slog.Warn("Redis unavailable, falling back to PostgreSQL",
+			"symbol", symbol,
 			"exchange", exchange,
 			"error", err)
-		
+
 		prices, pgErr := h.storage.GetAggregatedPrices(r.Context(), symbol, exchange, time.Minute)
 		if pgErr == nil && len(prices) > 0 {
 			latest := prices[0]
