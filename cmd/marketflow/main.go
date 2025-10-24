@@ -44,8 +44,8 @@ func main() {
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
-		<-sigChan
-		slog.Info("Received shutdown signal")
+		sig := <-sigChan
+		slog.Info("Received shutdown signal", "signal", sig)
 		cancel()
 	}()
 
@@ -73,7 +73,23 @@ func main() {
 	<-ctx.Done()
 	slog.Info("Shutting down gracefully...")
 	app.Stop()
-	time.Sleep(2 * time.Second)
+
+	// Wait for cleanup with timeout
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer shutdownCancel()
+
+	done := make(chan struct{})
+	go func() {
+		app.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		slog.Info("Shutdown completed successfully")
+	case <-shutdownCtx.Done():
+		slog.Warn("Shutdown timeout exceeded, forcing exit")
+	}
 }
 
 type Application struct {
@@ -86,6 +102,7 @@ type Application struct {
 	modeHandler    *handler.ModeHandler
 	mu             sync.RWMutex
 	mainCtx        context.Context
+	wg             sync.WaitGroup
 }
 
 func NewApplication(cfg *config.Config, cache *redis.Client, storage *postgres.PostgresRepository) *Application {
@@ -106,7 +123,9 @@ func (app *Application) Start(ctx context.Context) error {
 
 	app.server = transport.NewServer(app.cfg.App.Port, h)
 
+	app.wg.Add(1)
 	go func() {
+		defer app.wg.Done()
 		if err := app.server.Start(); err != nil {
 			slog.Error("HTTP server error", "error", err)
 		}
@@ -125,9 +144,23 @@ func (app *Application) RestartDataCollection(newMode string) error {
 
 	slog.Info("Restarting data collection", "old_mode", app.currentMode, "new_mode", newMode)
 
+	// Cancel existing data collection
 	if app.cancelExchange != nil {
 		app.cancelExchange()
-		time.Sleep(1 * time.Second)
+
+		// Wait for goroutines to finish with timeout
+		done := make(chan struct{})
+		go func() {
+			app.wg.Wait()
+			close(done)
+		}()
+
+		select {
+		case <-done:
+			slog.Info("Previous data collection stopped successfully")
+		case <-time.After(5 * time.Second):
+			slog.Warn("Timeout waiting for previous data collection to stop")
+		}
 	}
 
 	app.currentMode = newMode
@@ -167,9 +200,15 @@ func (app *Application) startDataCollection(ctx context.Context) error {
 	for _, source := range sources {
 		sourceChan := make(chan domain.Price, 100)
 
+		app.wg.Add(1)
 		go func(src domain.ExchangeSource, ch chan domain.Price) {
+			defer app.wg.Done()
+			defer close(ch)
+
 			if err := src.StartFetching(exchangeCtx, ch); err != nil {
-				slog.Error("Exchange fetch error", "exchange", src.GetName(), "error", err)
+				if exchangeCtx.Err() == nil {
+					slog.Error("Exchange fetch error", "exchange", src.GetName(), "error", err)
+				}
 			}
 		}(source, sourceChan)
 
@@ -182,9 +221,10 @@ func (app *Application) startDataCollection(ctx context.Context) error {
 		fanOut.Start(exchangeCtx)
 
 		outputChans := fanOut.GetOutputChannels()
-		workerOutputChan := make(chan domain.Price, 500)
 
 		for i, ch := range outputChans {
+			workerOutputChan := make(chan domain.Price, 500)
+
 			workerPool := concurrency.NewWorkerPool(
 				fmt.Sprintf("%s-worker-%d", source.GetName(), i),
 				1,
@@ -193,15 +233,19 @@ func (app *Application) startDataCollection(ctx context.Context) error {
 				app.processPrice,
 			)
 			workerPool.Start(exchangeCtx)
-		}
 
-		fanInInputs = append(fanInInputs, workerOutputChan)
+			fanInInputs = append(fanInInputs, workerOutputChan)
+		}
 	}
 
 	fanIn := concurrency.NewFanInAggregator("global-fanin", fanInInputs, 1000)
 	fanIn.Start(exchangeCtx)
 
-	go app.collectAndAggregate(exchangeCtx, fanIn.GetOutputChannel())
+	app.wg.Add(1)
+	go func() {
+		defer app.wg.Done()
+		app.collectAndAggregate(exchangeCtx, fanIn.GetOutputChannel())
+	}()
 
 	return nil
 }
@@ -211,9 +255,7 @@ func (app *Application) processPrice(price domain.Price) domain.Price {
 	defer cancel()
 
 	if err := app.cache.SetPrice(ctx, price); err != nil {
-		slog.Error("Failed to cache price", "symbol", price.Symbol, "exchange", price.Exchange, "error", err)
-	} else {
-		slog.Debug("Price cached", "symbol", price.Symbol, "exchange", price.Exchange, "value", price.Value)
+		slog.Debug("Failed to cache price", "symbol", price.Symbol, "exchange", price.Exchange, "error", err)
 	}
 	return price
 }
@@ -227,17 +269,26 @@ func (app *Application) collectAndAggregate(ctx context.Context, priceChan <-cha
 		select {
 		case <-ctx.Done():
 			slog.Info("Stopping price collection and aggregation")
+			// Save remaining data before exit
+			if len(priceBuffer) > 0 {
+				app.aggregateAndSave(context.Background(), priceBuffer)
+			}
 			return
 		case price, ok := <-priceChan:
 			if !ok {
-				slog.Info("Price channel closed")
+				slog.Info("Price channel closed, saving final data")
+				if len(priceBuffer) > 0 {
+					app.aggregateAndSave(context.Background(), priceBuffer)
+				}
 				return
 			}
 			key := fmt.Sprintf("%s:%s", price.Symbol, price.Exchange)
 			priceBuffer[key] = append(priceBuffer[key], price)
 		case <-ticker.C:
-			app.aggregateAndSave(ctx, priceBuffer)
-			priceBuffer = make(map[string][]domain.Price)
+			if len(priceBuffer) > 0 {
+				app.aggregateAndSave(ctx, priceBuffer)
+				priceBuffer = make(map[string][]domain.Price)
+			}
 		}
 	}
 }
@@ -275,7 +326,7 @@ func (app *Application) aggregateAndSave(ctx context.Context, priceBuffer map[st
 			MaxPrice:     max,
 		})
 
-		slog.Info("Aggregated prices",
+		slog.Debug("Aggregated prices",
 			"key", key,
 			"count", len(prices),
 			"avg", avg,
@@ -284,7 +335,10 @@ func (app *Application) aggregateAndSave(ctx context.Context, priceBuffer map[st
 	}
 
 	if len(aggregatedPrices) > 0 {
-		if err := app.storage.SaveAggregatedPrices(ctx, aggregatedPrices); err != nil {
+		saveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+
+		if err := app.storage.SaveAggregatedPrices(saveCtx, aggregatedPrices); err != nil {
 			slog.Error("Failed to save aggregated prices", "error", err)
 		} else {
 			slog.Info("Saved aggregated prices to PostgreSQL", "count", len(aggregatedPrices))
@@ -379,5 +433,18 @@ func printUsage() {
   marketflow --help
 
 Options:
-  --port N     Port number`)
+  --port N     Port number (default: 8080)
+  --help       Show this help message
+
+Environment Variables:
+  APP_PORT                 Application port (default: 8080)
+  APP_MODE                 Mode: test or live (default: test)
+  LOG_LEVEL                Logging level: Info, info, warn, error (default: info)
+  REDIS_HOST               Redis host (default: localhost)
+  REDIS_PORT               Redis port (default: 6379)
+  DB_HOST                  PostgreSQL host (default: localhost)
+  DB_PORT                  PostgreSQL port (default: 5432)
+  DB_USER                  PostgreSQL user (default: postgres)
+  DB_PASSWORD              PostgreSQL password (default: postgres)
+  DB_NAME                  PostgreSQL database name (default: marketflow)`)
 }
