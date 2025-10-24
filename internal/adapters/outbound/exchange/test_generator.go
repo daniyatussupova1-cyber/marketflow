@@ -1,7 +1,7 @@
 package exchange
 
 import (
-	"context" // "fmt" // УДАЛИТЬ ЭТУ СТРОКУ
+	"context"
 	"log/slog"
 	"marketflow/internal/config"
 	"marketflow/internal/domain"
@@ -10,69 +10,74 @@ import (
 	"time"
 )
 
-// TestGenerator реализует domain.ExchangeClient для генерации синтетических рыночных данных.
 type TestGenerator struct {
 	name             string
 	cfg              config.TestGeneratorConfig
-	mu               sync.Mutex         // Для защиты внутренних состояний, если бы они были
-	currentPrices    map[string]float64 // Хранит текущие цены для каждой пары
+	mu               sync.RWMutex
+	currentPrices    map[string]float64
 	initialPriceMin  float64
 	initialPriceMax  float64
 	priceFluctuation float64
-	randSource       rand.Source // Добавляем источник случайных чисел
+	rand             *rand.Rand
 }
 
-// NewTestGenerator создает новый экземпляр TestGenerator.
 func NewTestGenerator(name string, cfg config.TestGeneratorConfig) *TestGenerator {
 	return &TestGenerator{
 		name:             name,
 		cfg:              cfg,
 		currentPrices:    make(map[string]float64),
-		initialPriceMin:  20000.0,                               // Базовая минимальная цена для BTCUSDT
-		initialPriceMax:  30000.0,                               // Базовая максимальная цена для BTCUSDT
-		priceFluctuation: 50.0,                                  // Насколько сильно может меняться цена за один шаг
-		randSource:       rand.NewSource(time.Now().UnixNano()), // Инициализируем с новым сидом
+		initialPriceMin:  20000.0,
+		initialPriceMax:  30000.0,
+		priceFluctuation: 50.0,
+		rand:             rand.New(rand.NewSource(time.Now().UnixNano())),
 	}
 }
 
 func (tg *TestGenerator) StartFetching(ctx context.Context, priceChan chan<- domain.Price) error {
-	// Инициализация начальных цен для всех пар
+	// Initialize starting prices
 	symbols := []string{"BTCUSDT", "DOGEUSDT", "TONUSDT", "SOLUSDT", "ETHUSDT"}
-	r := rand.New(tg.randSource)
 
 	tg.mu.Lock()
 	for _, symbol := range symbols {
-		tg.currentPrices[symbol] = tg.generateInitialPrice(r, symbol)
+		tg.currentPrices[symbol] = tg.generateInitialPrice(symbol)
 	}
 	tg.mu.Unlock()
 
 	ticker := time.NewTicker(tg.cfg.GenerationInterval)
 	defer ticker.Stop()
 
+	slog.Info("Test generator started", "name", tg.name, "interval", tg.cfg.GenerationInterval)
+
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			slog.Info("Stopping test generator", "name", tg.name)
+			return ctx.Err()
 		case <-ticker.C:
 			for _, symbol := range symbols {
+				// Generate price with proper locking
 				tg.mu.Lock()
 				currentPrice := tg.currentPrices[symbol]
-				nextPrice := tg.generateNextPrice(r, currentPrice)
+				nextPrice := tg.generateNextPrice(currentPrice)
 				tg.currentPrices[symbol] = nextPrice
-				tg.mu.Unlock()
 
+				// Create price object while holding lock
 				price := domain.Price{
 					Symbol:    symbol,
 					Value:     nextPrice,
 					Exchange:  tg.name,
 					Timestamp: time.Now(),
 				}
+				tg.mu.Unlock()
 
+				// Send with timeout to prevent blocking
 				select {
 				case priceChan <- price:
-					// Цена успешно отправлена
-				default:
-					slog.Warn("Price channel is full, skipping update",
+					// Success
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(50 * time.Millisecond):
+					slog.Debug("Price channel full, skipping update",
 						"exchange", tg.name,
 						"symbol", symbol)
 				}
@@ -81,8 +86,7 @@ func (tg *TestGenerator) StartFetching(ctx context.Context, priceChan chan<- dom
 	}
 }
 
-func (tg *TestGenerator) generateInitialPrice(r *rand.Rand, symbol string) float64 {
-	// Разные диапазоны цен для разных пар
+func (tg *TestGenerator) generateInitialPrice(symbol string) float64 {
 	ranges := map[string]struct{ min, max float64 }{
 		"BTCUSDT":  {20000.0, 30000.0},
 		"ETHUSDT":  {1500.0, 2500.0},
@@ -96,15 +100,13 @@ func (tg *TestGenerator) generateInitialPrice(r *rand.Rand, symbol string) float
 		return 0.0
 	}
 
-	return priceRange.min + r.Float64()*(priceRange.max-priceRange.min)
+	return priceRange.min + tg.rand.Float64()*(priceRange.max-priceRange.min)
 }
 
-func (tg *TestGenerator) generateNextPrice(r *rand.Rand, currentPrice float64) float64 {
-	// Генерируем случайное изменение цены в пределах priceFluctuation
-	change := (r.Float64()*2 - 1) * tg.priceFluctuation
+func (tg *TestGenerator) generateNextPrice(currentPrice float64) float64 {
+	change := (tg.rand.Float64()*2 - 1) * tg.priceFluctuation
 	newPrice := currentPrice + change
 
-	// Предотвращаем отрицательные цены
 	if newPrice <= 0 {
 		return currentPrice
 	}
@@ -117,5 +119,5 @@ func (tg *TestGenerator) GetName() string {
 }
 
 func (tg *TestGenerator) HealthCheck(ctx context.Context) error {
-	return nil // Тестовый генератор всегда "здоров"
+	return nil
 }
