@@ -32,6 +32,14 @@ type ModeResponse struct {
 	Message string `json:"message"`
 }
 
+var validSymbols = map[string]bool{
+	"BTCUSDT":  true,
+	"DOGEUSDT": true,
+	"TONUSDT":  true,
+	"SOLUSDT":  true,
+	"ETHUSDT":  true,
+}
+
 func NewHandler(cache domain.CacheRepository, storage domain.StorageRepository) *Handler {
 	return &Handler{
 		cache:   cache,
@@ -43,9 +51,16 @@ func (h *Handler) SetModeHandler(mh *ModeHandler) {
 	h.modeHandler = mh
 }
 
+func validateSymbol(symbol string) error {
+	if !validSymbols[symbol] {
+		return fmt.Errorf("invalid symbol: %s. Valid symbols: BTCUSDT, DOGEUSDT, TONUSDT, SOLUSDT, ETHUSDT", symbol)
+	}
+	return nil
+}
+
 func (h *Handler) GetLatestPrice(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/prices/latest/")
-	path = strings.TrimSuffix(path, "/") // Убираем trailing slash
+	path = strings.TrimSuffix(path, "/")
 	parts := strings.Split(path, "/")
 
 	var symbol, exchange string
@@ -56,25 +71,45 @@ func (h *Handler) GetLatestPrice(w http.ResponseWriter, r *http.Request) {
 		exchange = parts[0]
 		symbol = parts[1]
 	} else {
-		h.respondWithError(w, http.StatusBadRequest, "Invalid path")
+		h.respondWithError(w, http.StatusBadRequest, "Invalid path format. Use /prices/latest/{symbol} or /prices/latest/{exchange}/{symbol}")
 		return
 	}
 
-	slog.Info("GetLatestPrice request", "symbol", symbol, "exchange", exchange)
+	if err := validateSymbol(symbol); err != nil {
+		h.respondWithError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	var price *domain.Price
 	var err error
 
+	// Try Redis first
 	if exchange != "" {
 		price, err = h.cache.GetLatestPriceByExchange(r.Context(), symbol, exchange)
 	} else {
 		price, err = h.cache.GetLatestPrice(r.Context(), symbol)
 	}
 
+	// Fallback to PostgreSQL if Redis fails
 	if err != nil {
-		slog.Warn("Price not found", "symbol", symbol, "exchange", exchange, "error", err)
-		h.respondWithError(w, http.StatusNotFound, fmt.Sprintf("Price not found: %v", err))
-		return
+		slog.Warn("Redis unavailable, falling back to PostgreSQL", 
+			"symbol", symbol, 
+			"exchange", exchange,
+			"error", err)
+		
+		prices, pgErr := h.storage.GetAggregatedPrices(r.Context(), symbol, exchange, time.Minute)
+		if pgErr == nil && len(prices) > 0 {
+			latest := prices[0]
+			price = &domain.Price{
+				Symbol:    latest.Symbol,
+				Value:     latest.AveragePrice,
+				Exchange:  latest.Exchange,
+				Timestamp: latest.Timestamp,
+			}
+		} else {
+			h.respondWithError(w, http.StatusNotFound, fmt.Sprintf("Price not found: %v", err))
+			return
+		}
 	}
 
 	h.respondWithJSON(w, http.StatusOK, price)
@@ -82,7 +117,7 @@ func (h *Handler) GetLatestPrice(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) GetHighestPrice(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/prices/highest/")
-	path = strings.TrimSuffix(path, "/") // Убираем trailing slash
+	path = strings.TrimSuffix(path, "/")
 	parts := strings.Split(path, "/")
 	period := r.URL.Query().Get("period")
 
@@ -94,7 +129,12 @@ func (h *Handler) GetHighestPrice(w http.ResponseWriter, r *http.Request) {
 		exchange = parts[0]
 		symbol = parts[1]
 	} else {
-		h.respondWithError(w, http.StatusBadRequest, "Invalid path")
+		h.respondWithError(w, http.StatusBadRequest, "Invalid path format")
+		return
+	}
+
+	if err := validateSymbol(symbol); err != nil {
+		h.respondWithError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -108,13 +148,7 @@ func (h *Handler) GetHighestPrice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	slog.Info("GetHighestPrice request",
-		"symbol", symbol,
-		"exchange", exchange,
-		"period", period,
-		"duration", duration)
-
-	// Для периодов меньше минуты используем Redis
+	// For periods less than 1 minute, use Redis
 	if duration < time.Minute {
 		prices, err := h.cache.GetPricesInRange(r.Context(), symbol, exchange, duration)
 		if err != nil {
@@ -124,10 +158,6 @@ func (h *Handler) GetHighestPrice(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if len(prices) == 0 {
-			slog.Warn("No prices found in cache",
-				"symbol", symbol,
-				"exchange", exchange,
-				"duration", duration)
 			h.respondWithError(w, http.StatusNotFound, "No prices found for the specified period")
 			return
 		}
@@ -139,12 +169,6 @@ func (h *Handler) GetHighestPrice(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		slog.Info("Highest price found from cache",
-			"symbol", highest.Symbol,
-			"exchange", highest.Exchange,
-			"value", highest.Value,
-			"prices_count", len(prices))
-
 		h.respondWithJSON(w, http.StatusOK, map[string]interface{}{
 			"symbol":       highest.Symbol,
 			"exchange":     highest.Exchange,
@@ -155,7 +179,7 @@ func (h *Handler) GetHighestPrice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Для периодов >= минуты используем PostgreSQL
+	// For periods >= 1 minute, use PostgreSQL
 	prices, err := h.storage.GetAggregatedPrices(r.Context(), symbol, exchange, duration)
 	if err != nil {
 		slog.Error("Failed to get aggregated prices", "error", err)
@@ -186,7 +210,7 @@ func (h *Handler) GetHighestPrice(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) GetLowestPrice(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/prices/lowest/")
-	path = strings.TrimSuffix(path, "/") // Убираем trailing slash
+	path = strings.TrimSuffix(path, "/")
 	parts := strings.Split(path, "/")
 	period := r.URL.Query().Get("period")
 
@@ -198,7 +222,12 @@ func (h *Handler) GetLowestPrice(w http.ResponseWriter, r *http.Request) {
 		exchange = parts[0]
 		symbol = parts[1]
 	} else {
-		h.respondWithError(w, http.StatusBadRequest, "Invalid path")
+		h.respondWithError(w, http.StatusBadRequest, "Invalid path format")
+		return
+	}
+
+	if err := validateSymbol(symbol); err != nil {
+		h.respondWithError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -212,13 +241,6 @@ func (h *Handler) GetLowestPrice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	slog.Info("GetLowestPrice request",
-		"symbol", symbol,
-		"exchange", exchange,
-		"period", period,
-		"duration", duration)
-
-	// Для периодов меньше минуты используем Redis
 	if duration < time.Minute {
 		prices, err := h.cache.GetPricesInRange(r.Context(), symbol, exchange, duration)
 		if err != nil {
@@ -248,7 +270,6 @@ func (h *Handler) GetLowestPrice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Для периодов >= минуты используем PostgreSQL
 	prices, err := h.storage.GetAggregatedPrices(r.Context(), symbol, exchange, duration)
 	if err != nil {
 		h.respondWithError(w, http.StatusInternalServerError, fmt.Sprintf("Error: %v", err))
@@ -278,7 +299,7 @@ func (h *Handler) GetLowestPrice(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) GetAveragePrice(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/prices/average/")
-	path = strings.TrimSuffix(path, "/") // Убираем trailing slash
+	path = strings.TrimSuffix(path, "/")
 	parts := strings.Split(path, "/")
 	period := r.URL.Query().Get("period")
 
@@ -290,7 +311,12 @@ func (h *Handler) GetAveragePrice(w http.ResponseWriter, r *http.Request) {
 		exchange = parts[0]
 		symbol = parts[1]
 	} else {
-		h.respondWithError(w, http.StatusBadRequest, "Invalid path")
+		h.respondWithError(w, http.StatusBadRequest, "Invalid path format")
+		return
+	}
+
+	if err := validateSymbol(symbol); err != nil {
+		h.respondWithError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -304,13 +330,6 @@ func (h *Handler) GetAveragePrice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	slog.Info("GetAveragePrice request",
-		"symbol", symbol,
-		"exchange", exchange,
-		"period", period,
-		"duration", duration)
-
-	// Для периодов меньше минуты используем Redis
 	if duration < time.Minute {
 		prices, err := h.cache.GetPricesInRange(r.Context(), symbol, exchange, duration)
 		if err != nil {
@@ -339,7 +358,6 @@ func (h *Handler) GetAveragePrice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Для периодов >= минуты используем PostgreSQL
 	prices, err := h.storage.GetAggregatedPrices(r.Context(), symbol, exchange, duration)
 	if err != nil {
 		h.respondWithError(w, http.StatusInternalServerError, fmt.Sprintf("Error: %v", err))
@@ -410,18 +428,20 @@ func (h *Handler) HealthCheck(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 
-	// Проверяем Redis
+	// Check Redis
 	if _, err := h.cache.GetLatestPrice(ctx, "BTCUSDT"); err != nil {
-		slog.Warn("Cache health check failed", "error", err)
-		response.Status = "degraded"
+		slog.Debug("Cache health check failed", "error", err)
 		response.CacheOK = false
 	}
 
-	// Проверяем PostgreSQL
+	// Check PostgreSQL
 	if _, err := h.storage.GetAggregatedPrices(ctx, "BTCUSDT", "", time.Minute); err != nil {
-		slog.Warn("Storage health check failed", "error", err)
-		response.Status = "degraded"
+		slog.Debug("Storage health check failed", "error", err)
 		response.StorageOK = false
+	}
+
+	if !response.CacheOK || !response.StorageOK {
+		response.Status = "degraded"
 	}
 
 	statusCode := http.StatusOK
