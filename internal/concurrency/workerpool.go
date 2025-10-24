@@ -5,21 +5,18 @@ import (
 	"log/slog"
 	"marketflow/internal/domain"
 	"sync"
-	// Добавьте импорт time
+	"time"
 )
 
-// WorkerPool представляет собой пул горутин (воркеров), которые обрабатывают входящие цены.
 type WorkerPool struct {
-	name        string // Имя пула, например, "Exchange1-WorkerPool"
+	name        string
 	numWorkers  int
 	inputCh     <-chan domain.Price
-	outputCh    chan<- domain.Price                   // Канал, куда отправляются обработанные цены
-	processFunc func(price domain.Price) domain.Price // Функция, выполняющая основную работу
-	wg          sync.WaitGroup                        // Для ожидания завершения всех воркеров
+	outputCh    chan<- domain.Price
+	processFunc func(price domain.Price) domain.Price
+	wg          sync.WaitGroup
 }
 
-// NewWorkerPool создает новый экземпляр WorkerPool.
-// processFunc - это функция, которая будет выполняться каждым воркером для обработки Price.
 func NewWorkerPool(
 	name string,
 	numWorkers int,
@@ -36,63 +33,48 @@ func NewWorkerPool(
 	}
 }
 
-// Start запускает воркеры пула.
-// Контекст используется для graceful shutdown.
 func (wp *WorkerPool) Start(ctx context.Context) {
 	slog.Info("Worker pool starting", "pool", wp.name, "workers", wp.numWorkers)
 
 	for i := 0; i < wp.numWorkers; i++ {
 		wp.wg.Add(1)
-		go wp.worker(ctx, i+1) // Запускаем каждую рабочую горутину
+		go wp.worker(ctx, i+1)
 	}
 
-	// Горутина для ожидания завершения всех воркеров и закрытия выходного канала.
 	go func() {
 		wp.wg.Wait()
-		slog.Info("All workers in pool stopped. Closing output channel.", "pool", wp.name)
-		// Важно: закрывать канал outputCh нужно только здесь, когда все воркеры завершили работу,
-		// чтобы получатель знал, что больше данных не будет.
-		// Если outputCh используется несколькими пулами, то закрытие должно быть скоординировано
-		// (например, в Fan-In Aggregator). Для простоты здесь закрываем, предполагая один источник.
-		// Если outputCh общий для нескольких пулов, то его закрытие будет в Fan-In.
-		// Пока для демонстрации это будет так.
-		// close(wp.outputCh) // TODO: Определить, где именно должен закрываться общий outputCh (скорее всего, в Fan-In)
+		slog.Info("All workers in pool stopped", "pool", wp.name)
 	}()
 }
 
-// worker - это функция, выполняемая каждой отдельной рабочей горутиной.
 func (wp *WorkerPool) worker(ctx context.Context, id int) {
 	defer wp.wg.Done()
-	slog.Debug("Worker started", "pool", wp.name, "worker_id", id)
+	slog.Info("Worker started", "pool", wp.name, "worker_id", id)
 
 	for {
 		select {
 		case <-ctx.Done():
-			slog.Debug("Worker stopping", "pool", wp.name, "worker_id", id, "reason", ctx.Err())
+			slog.Info("Worker stopping", "pool", wp.name, "worker_id", id)
 			return
 		case price, ok := <-wp.inputCh:
 			if !ok {
-				slog.Debug("Worker stopping, input channel closed", "pool", wp.name, "worker_id", id)
-				return // Входной канал закрыт, воркер завершает работу
+				slog.Info("Worker stopping, input channel closed", "pool", wp.name, "worker_id", id)
+				return
 			}
 
-			// Выполняем полезную работу
 			processedPrice := wp.processFunc(price)
 
-			// Отправляем обработанные данные в выходной канал
 			select {
 			case wp.outputCh <- processedPrice:
-				// Успешно отправлено
-			case <-ctx.Done(): // Проверяем контекст еще раз на случай, если outputCh был заблокирован
-				slog.Debug("Worker stopping during output send", "pool", wp.name, "worker_id", id, "symbol", processedPrice.Symbol)
+				// Successfully sent
+			case <-ctx.Done():
+				slog.Info("Worker stopping during output send", "pool", wp.name, "worker_id", id)
 				return
-			default:
-				// Если выходной канал заблокирован, логируем и возможно, пропускаем.
-				slog.Warn("Output channel full, dropping processed price in WorkerPool",
+			case <-time.After(100 * time.Millisecond):
+				slog.Warn("Output channel blocked in WorkerPool",
 					"pool", wp.name,
 					"worker_id", id,
-					"symbol", processedPrice.Symbol,
-				)
+					"symbol", processedPrice.Symbol)
 			}
 		}
 	}
